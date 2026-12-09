@@ -1,434 +1,402 @@
-# Architecture: `avowatt` — Linux Process Resource & Energy Profiler
+# avowatt — Design (Revision 5, final)
 
-**Revision 3.** Rev 2 incorporated one independent review; Rev 3 incorporates two more. §12 is the change log, with sources and the points I disagreed with.
+Rev 5 is the design to build. It merges Rev 4 with three independent research critiques. The profiler is the mandatory core. The research layer asks whether the profiler's own advice is right. §13 records what changed and what was rejected.
 
 ---
 
-## 1. Problem framing and positioning
+## 0. Thesis
 
-Three measurement problems, one UX problem:
+### 0.1 The question
 
-1. **CPU/memory/I/O attribution.** Solved territory (`/proc`, cgroups, `perf_events`). The work is low overhead, correct identity, and honest visibility, not new math.
-2. **Energy.** The kernel exposes energy per RAPL *domain*, never per process. Per-process energy is always an **estimated attribution of measured energy**: domain energy, minus an idle floor, split by a versioned attribution model. RAPL does not see disks, SSDs, NICs, displays, or PSU loss, so the tool never claims to measure them.
-3. **Recommendations.** Evidence-backed rules today. Don't over-build this.
-4. **UX.** The thing people screenshot. A product, not a `top` clone.
+> **When a profiler tells you which process to stop, is it right? On a power-limited Linux laptop, we measure by randomized intervention how much energy each candidate action actually saves, and test when "top consumer" advice picks the wrong action, and why.**
 
-**Prior art, and why this exists anyway.** It is a crowded space, and Rev 1 overclaimed novelty:
+What is already known and therefore **not** claimed: different instruction mixes draw different power per CPU-second (AVX vs scalar vs memory-bound). That result is decades old.
 
-| Tool | What it does well | Where it sits |
+What is not established, as far as we know (to verify in M0): whether **attribution-based advice selects good actions** on a real personal machine. Three mechanisms can make "stop the top CPU process" wrong:
+1. **Power-budget displacement.** Under a binding package power limit (PL1), throttling one process lets co-runners turbo into the freed budget, so package power barely drops.
+2. **Power ≠ energy.** Throttling a *finite* job lowers watts but stretches runtime, and the idle floor keeps burning. Energy-to-completion can stay flat or rise ("race to idle").
+3. **Ranking mismatch.** CPU share and energy per CPU-second differ across processes, so the top-share process need not be the best one to act on.
+
+**The contribution is decision quality**, measured as **action regret**. Lock-in measurement is one instrument used to make better decisions; it is not claimed to be an oracle.
+
+### 0.2 Pre-registered hypotheses
+
+Each hypothesis has three possible outcomes. Equivalence-style tests use 95% bootstrap CIs.
+
+| | Hypothesis | Supported if | Falsified if | Otherwise |
+|---|---|---|---|---|
+| **H1** Displacement | Under a **verified binding PL1** with a CPU-saturated co-runner on a disjoint physical core, throttling the target to 50% reduces median package power by **< 5%** | Upper CI bound of the reduction < 5% in ≥ 8 of 12 conditions | Reduction ≥ 10% with lower CI bound > 5% in ≥ 8 of 12 conditions | Inconclusive (reported as such) |
+| **H2** Endpoint | Under the same conditions, throttling reduces **energy to complete both fixed jobs** by **< 5%**, even though it changes the target's completion time | Upper CI bound < 5% in ≥ 8 of 12 | Reduction ≥ 10% with lower CI bound > 5% in ≥ 8 of 12 | Inconclusive |
+| **H3** Decision value | On 10 held-out mixes, intervention-informed action selection lowers median normalized regret by **≥ 10 percentage points** vs top-CPU-share selection | Improvement ≥ 10 pts, CI excluding 0 | Improvement < 5 pts, or top-CPU ties or beats it in ≥ 7 of 10 mixes | Inconclusive |
+
+**Manipulation check (not a hypothesis).** The **uncapped** control must show a ≥ 10% package-power reduction from the same throttle. If it doesn't, the throttle itself isn't working and H1/H2 are void.
+
+**Every outcome is reportable:**
+- If H1 and H2 fail, cap-aware advice is unnecessary on this class of laptop.
+- If H3 fails, simple share-based tools are vindicated for action selection, and avowatt keeps them as the default.
+
+### 0.3 Endpoints (fixed before data collection; never switched afterwards)
+
+| Endpoint | Used for | Definition |
 |---|---|---|
-| **powertop** | Per-process power estimates, wakeup accounting via tracepoints, its own calibration, tunable suggestions | Closest desktop prior art. Study its wakeup and calibration code before writing ours |
-| **Scaphandre** | Rust, RAPL-based per-process attribution by CPU time, Prometheus exporter | Server/exporter-first |
-| **Kepler** | eBPF + perf counters, trained power models, per-pod energy | Kubernetes-first |
-| **PowerAPI / SmartWatts** | Learns per-machine models from perf counters against RAPL | Research middleware |
+| **Power effect** ΔP | Continuous workloads (background apps, services) | Mean package power with the action minus without, over a fixed steady-state window |
+| **Work effect** ΔE | Finite workloads (compile, encode, compress) | Package energy to complete the **whole** fixed work set with the action minus without. Foreground-only energy is reported separately and never substituted |
+| **QoS** | Always reported next to the endpoint | Completion time of each job; throughput of continuous jobs |
 
-Calibration and per-process RAPL are not the differentiator. The bet is:
-- **Accounting that adds up**, with baseline and unattributed energy shown as rows.
-- **Validated error, published per model version.**
-- **Recommendations that come with evidence.**
-- **A desktop/developer UX that is a pleasure to use.**
+The primary domain is **package** (well-defined). **psys** is the key secondary endpoint, closest to battery drain. A subset of results is confirmed with long battery-discharge runs.
 
-Milestone 0 (§10) is reading those four codebases.
+---
 
-## 2. Non-functional requirements
+## 1. Scope
 
-| Requirement | Target | Notes |
+| Layer | Contents | Status |
 |---|---|---|
-| Sampler CPU overhead | Default budget 0.5% of one core, **enforced by a governor** that trades cadence and depth for budget and shows the trade in the UI | The per-process cost is measured in the M0 spike before any number is promised. A typical desktop with ~600 processes is the reference point, not a quiet VM |
-| Memory | <30MB RSS steady state; tracked-process table capped (default 8,192) with LRU eviction of dead identities | The risk is identity-table growth under churn, not the ring buffers |
-| Privilege | Fully functional unprivileged, **within what the kernel lets an unprivileged user observe**, and the UI says exactly what that is (§4.2). Energy watts need opt-in powercap access (§8). The main binary never holds capabilities | |
-| Latency | Sample→render <200ms; rendering never blocks on `/proc` | Sampling runs on its own threads (§4.3) |
-| Portability | Linux ≥5.4, x86_64 + aarch64. cgroups v2 for group features (v1/hybrid detected and reported) | |
+| **Core** (assignment) | `/proc` CPU, memory, I/O; RAPL energy with exact accounting; `cputime-v1` attribution; regime-aware recommendations; CLI + TUI; tests; `.deb`; docs; release | Must ship |
+| **Intervention** | Actuator, lock-in predictor, switchback A/B (`avowatt verify`), validity gate | Thesis instrument, also a product feature |
+| **Experiments** | E0 validity gate, E1 displacement (H1, H2), E2 decision regret (H3) | Thesis |
+| **Roadmap** | Daemon, exporter, eBPF wakeup study, GPU, learned policy, cross-machine replication, SMT placement, κ transfer study | Designed, not built |
 
-## 3. High-level architecture
+A layer starts only when the previous one is tested and tagged.
 
-The pipeline is a fan-in around a per-tick frame, not a linear pipe:
+---
+
+## 2. Prior art
+
+*All entries are leads, verified in the M0 literature search. Nothing here is cited as fact until checked.*
+
+| Work | Relevance |
+|---|---|
+| Scaphandre | RAPL × CPU-time share; this is our policy **P_cpu** and model `cputime-v1` |
+| Kepler, PowerAPI/SmartWatts | Counter-based attribution; our exploratory policy **P_cyc** |
+| powertop | Desktop per-process estimates, wakeups, tunables advice; the closest product prior art |
+| Coz (causal profiling) | Inspiration: intervene and measure, applied here to energy decisions |
+| Brooks et al. 2000 (Wattch); Isci & Martonosi 2003 | Per-unit power variation is known; it is not our claim |
+| Le Sueur & Heiser 2010 (DVFS, diminishing returns) | Race-to-idle and energy-to-completion background for H2 |
+| Hackenberg et al.; Khan et al. 2018 ("RAPL in Action") | RAPL accuracy and characterization |
+| Lo et al. 2014 (Pegasus) | Power management under limits; background for H1 |
+
+---
+
+## 3. Architecture
 
 ```
-   ┌────────────────────┐   ┌─────────────────────┐   ┌───────────────────┐
-   │  ProcessRegistry    │   │  Collectors          │   │  EnergyMeter       │
-   │  discovery, identity│──▶│  process / system /  │   │  RAPL domains,     │
-   │  metadata, eviction │   │  group (typed        │   │  battery, trust    │
-   └─────────┬──────────┘   │  metric descriptors) │   └─────────┬─────────┘
-             │              └──────────┬──────────┘             │
-             ▼                         ▼                          ▼
-   ┌──────────────────────────────────────────────────────────────────────┐
-   │  Aggregator → TickFrame (immutable, versioned per tick)                 │
-   │  counters→rates (generic, from descriptors) · windows · observability   │
-   └──────────────┬───────────────────────────────┬─────────────────────────┘
-                  ▼                               ▼
-   ┌──────────────────────────┐      ┌───────────────────────────────┐
-   │ EnergyModel (versioned)   │─────▶│ Scorer → Rules (declared reqs) │
-   │ cputime-v1 default        │      │ → Recommendations + typed      │
-   │ perf-v1 experimental      │      │   Actions                      │
-   └──────────────────────────┘      └───────────────┬───────────────┘
-                                                      ▼
-                         Snapshot published via ArcSwap (one writer, N readers)
-                                                      │
-                ┌─────────────────────────────────────┼─────────────────────┐
-                ▼                    ▼                ▼                     ▼
-           TUI (ratatui)      CLI / --json      `record` (raw)     exporter (daemon)
+ ProcessRegistry ─▶ Collectors ─▶ Aggregator ─▶ Snapshot (immutable, seq-numbered, ArcSwap)
+                                                   │
+ EnergyMeter (RAPL topology, wrap, floor) ─────────┤
+ PowerLimits (PL1/PL2, headroom, regime) ──────────┤
+                                                   ├─▶ Accounting (exact, §4.5)
+                                                   ├─▶ cputime-v1 / cycles-v1 attribution
+                                                   ├─▶ Advisor (rules + regime + verified effects)
+                                                   └─▶ Recorder (.wwr)
+ Actuator (cpu.max | SIGSTOP/CONT, restore watchdog)
+   ├─▶ LockIn  (PRBS, short slots)        → predicted ΔP with CI
+   └─▶ Switchback (randomized blocks)     → realized ΔP / ΔE with CI   (`avowatt verify`, experiments)
+ ExperimentHarness (root, experiments only): PL1 control, cooldowns, protocols, randomization
+                                                   │
+                                     TUI · CLI · JSON
 ```
 
-**Core rules of the design:**
-- `avowatt-core` is a library with no UI dependency. Frontends stay thin.
-- **Measurement is separated from attribution.** `EnergyMeter` answers "how many joules did each domain use?" `EnergyModel` answers "how do we split the dynamic part?" Models are swappable, versioned, and validated independently.
-- **Raw is stable, derived is not.** The raw record format (measurements only) is versioned and kept compatible from 0.1. Derived output (attributions, scores, the JSON schema) is explicitly unstable through 0.x and frozen at 1.0, after the model is validated. This keeps users' recorded data and calibration runs valid across model changes, because derived numbers can be recomputed from raw.
-- **"Extension points," not "plugins."** Collector, EnergyModel and Rule are in-tree traits. Adding one means recompiling. No dynamic loading is planned.
+- `avowatt-core` is a UI-free library. Frontends are thin.
+- **Measurement, attribution, and intervention are separate modules.** Attribution answers "whose share?" Intervention answers "what happens if I act?"
+- **Publication:** the cheap sampler owns the tick sequence. Expensive-tier observations are merged with their age attached. Each section carries `observed_at`, `interval`, and `completeness`.
+- Models, rules and the advisor receive **typed views** built from their declared requirements.
 
-## 4. Component design
+---
 
-### 4.1 ProcessRegistry — discovery, identity, lifecycle
+## 4. Core profiler
 
-This component owns the process list. Collectors never enumerate processes themselves.
+### 4.1 ProcessRegistry
+- **Identity** is `(pid, start_time)`. The `stat` parser splits at the **last `)`**, because `comm` is process-controlled.
+- All reads go through a per-process `/proc/<pid>` dirfd. A process counts as gone on `ENOENT`/`ESRCH`, an empty or invalid read, or a `start_time` mismatch. The kernel matrix verifies that a held fd never resolves to a replacement process.
+- A new identity resets counter baselines.
+- **Kernel threads** are identified by the `PF_KTHREAD` bit (`0x00200000`) in `stat` field 9 and shown as a `kernel threads` row. Zombies are skipped. avowatt shows itself as a `self` row.
+- **Metadata:** `cmdline`/`exe` are refreshed every 30s and whenever `comm` changes. Cgroup membership is refreshed every 10s.
+- **fd budget:** `tracked × fds_per_process + reserve ≤ RLIMIT_NOFILE soft limit`. The limit is never raised silently. Over budget, the registry falls back to per-tick `openat`.
+- **Memory:** deep 5-minute history is kept only for the top-N processes (default 64, stored as `f32`). All others keep the last two samples plus moving averages. The 30MB target holds at 10k processes.
 
-- **Identity** = `(pid, start_time)`. `start_time` is field 22 of `stat`.
-- **Parsing `stat`.** Field 2 (`comm`) is process-controlled and can contain spaces and `)`. The parser splits at the **last** `)` and indexes fields from there. This is the classic `/proc` parsing bug and it gets a fuzz target.
-- **Reuse-safe reads.** All per-process reads go through a directory fd on `/proc/<pid>` using `openat()`. That fd stays bound to the original task: after exit and PID reuse, reads through it fail with `ESRCH` and never return the new task's data. `stat` is read first through the fd and its `start_time` checked against the known identity.
-- **Held fds (optimization, gated on M0 measurement).** For tracked processes, keep the cheap-tier file fds (`stat`, `statm`, `io`) open and re-read them with `pread(…, 0)`, which regenerates seq_file contents. This avoids path lookup and open/close per tick. It costs about 3 fds per process, so the soft `RLIMIT_NOFILE` is raised to the hard limit at startup. When fd headroom is low, the registry falls back to per-tick `openat`. Held fds are reuse-safe for the same reason dirfds are.
-- **Identity change resets counter baselines.** A new `(pid, start_time)` never computes deltas against the old identity's counters.
-- **Process classes:**
-  - Kernel threads (`PF_KTHREAD` in `stat` flags) are aggregated into a **"kernel"** row.
-  - Zombies are skipped.
-  - avowatt shows **itself** as a pinned **"avowatt (self)"** row. That's more honest than hiding it, and it matches the overhead footer.
-- **Metadata.** `cmdline`/`exe`/`uid`/cgroup are read at discovery and refreshed only when `comm` changes (exec), not every tick.
-- **Eviction.** Dead identities are kept until they leave the longest active window (default 5 min), then evicted. A hard cap on the tracked table uses LRU-by-last-activity.
-- **Namespaces.** Inside a container without `--pid=host` the tool sees only container PIDs. `doctor` reports this.
+### 4.2 Collectors
 
-### 4.2 Metric model, collectors, and observability
-
-**Typed metric descriptors.** Each collector declares what it emits, and the aggregator computes rates generically from that. A new metric doesn't touch aggregator code.
+Typed descriptors drive generic rate computation:
 
 ```rust
-enum MetricKind { Counter { wraps_at: Option<u64> }, Gauge }
-struct MetricDesc { id: MetricId, kind: MetricKind, unit: Unit, tier: Tier }
-
-trait ProcessCollector: Send {
-    fn describe(&self) -> &[MetricDesc];
-    fn sample(&mut self, proc: &ProcHandle, out: &mut ProcRow) -> Result<(), ProcError>;
-    fn probe(&mut self) -> Availability;      // re-run on resume, every 60s, and on SIGHUP
-}
-trait SystemCollector: Send { fn describe(&self) -> &[MetricDesc]; fn sample(&mut self, out: &mut SysRow) -> Result<()>; fn probe(&mut self) -> Availability; }
-trait GroupCollector:  Send { fn describe(&self) -> &[MetricDesc]; fn sample(&mut self, out: &mut GroupRows) -> Result<()>; fn probe(&mut self) -> Availability; }
-
-enum ProcError { Gone, NotObservable(Reason), Transient }   // per-process, never fails the tick
-enum Availability { Full, Degraded(Reason), Unavailable(Reason) }  // per-collector
+enum MetricKind { Counter { wraps_at: Option<u64>, reset: ResetPolicy }, Gauge }
+struct MetricDesc { id: MetricId, kind: MetricKind, unit: Unit, scope: Scope, tier: Tier }
+enum ProcError { Gone, NotObservable(Reason), Transient }   // never fails the tick
 ```
-
-`ProcRow` is columnar storage keyed by `MetricId`. Absent values are stored as an explicit `Missing(reason)`, never as zero.
-
-**Collectors:**
 
 | Collector | Tier | Source | Notes |
 |---|---|---|---|
-| `CpuCollector` | Cheap | `stat` | utime/stime (whole thread group) + cutime/cstime (reaped children → parent). Converted with `sysconf(_SC_CLK_TCK)`, never a hardcoded 100. Tick-quantized (10ms at USER_HZ=100): fine for ranking, too coarse for low-CPU rules (see Rules) |
-| `MemCollector` | Cheap: `statm` (RSS) · Expensive: `smaps_rollup` | | Expensive tier gives **PSS** (fair share: who holds memory), **USS** = Private_Clean+Private_Dirty (what closing it would roughly free), and **SwapPss**. The UI labels each one for what it means |
-| `IoCollector` | Cheap | `io` | `read_bytes`/`write_bytes`/`cancelled_write_bytes`. Writeback is often charged to `kworker`/`jbd2`, so this is documented as approximate. Missing without `CONFIG_TASK_IO_ACCOUNTING` → `Unavailable` |
-| `ThreadSchedCollector` | Expensive | `task/*/schedstat`, `task/*/status` | **Per-thread**, because `/proc/<pid>/status` context-switch counters and `/proc/<pid>/schedstat` cover the leader thread only. Gives ns-resolution CPU time and run counts. Runs only for rule candidates and top-N. If schedstat reports zeros (config dependent), falls back to tick-based CPU |
-| `PerfCollector` | Expensive | `perf_event_open` | cycles, instructions, LLC misses. Only within existing permissions (`perf_event_paranoid`; own processes). **No capability is granted for it.** Feeds the experimental model only |
-| `GpuCollector` | Expensive | `/proc/<pid>/fdinfo/*` DRM client usage stats (`drm-engine-*`) | Per-client GPU engine time on drivers that expose it (i915/xe/amdgpu/msm and others). Driver for the graphics energy domain |
-| `RaplMeter` | System | powercap sysfs | See §4.4 |
-| `BatteryMeter` | System | `/sys/class/power_supply/BAT*/power_now` (or `current_now × voltage_now`) | World-readable. A **measured whole-platform** power source on laptops while discharging |
-| `CpuTotalsCollector` | System | `/proc/stat`, `/sys/devices/system/cpu/online` | Total CPU time (for the unattributed bucket); online CPUs for normalization under hotplug |
-| `EnvCollector` | System | `mountinfo`, `cpuinfo` flags, `/sys/fs/cgroup`, uname | hidepid, `hypervisor` flag, cgroup version, container detection |
-| `CgroupCollector` | Group | cgroup v2 `cpu.stat`, `memory.current`, `io.stat` | `cpu.stat` includes exited tasks, so it catches churn within a cgroup |
+| CPU | cheap | `stat` | utime/stime via `sysconf(_SC_CLK_TCK)`. `cutime`/`cstime` **not** used for attribution; they only label a parent as "spawned churn" |
+| Memory | cheap / expensive | `statm` · `smaps_rollup` | RSS every tick. Expensive tier: PSS, USS (Private_Clean + Private_Dirty, the smem definition; hugetlb separate), SwapPss |
+| I/O | cheap | `io` | Block read/write and cancelled bytes. Writeback is charged to kernel threads (documented) |
+| Thread sched | expensive | `task/*/schedstat`, `task/*/status` | Per thread; ns CPU time for interventions and rules |
+| Perf | expensive | `perf_event_open` | cycles, instructions for own processes; feeds P_cyc |
+| CPU totals | system | `/proc/stat` per CPU | Handles hotplug mid-interval |
+| **PowerLimits** | system | `constraint_*_power_limit_uw`, `*_time_window_us`, `enabled`, for **both** `intel-rapl` and `intel-rapl-mmio` | The effective limit is the minimum across interfaces. Gives the regime: `binding` when mean package power ≥ 95% of PL1 over the window, otherwise `headroom` |
+| Env | system | `mountinfo`, cgroup fs, `cpuinfo`, topology | hidepid, cgroup version, hypervisor, SMT sibling map, thermald state |
 
-**Observability is a first-class output.** Unprivileged users can read other users' `stat`/`statm`, but `io`, `smaps_rollup`, DRM fdinfo and perf counters need ptrace-read access to the target (same UID, or `CAP_SYS_PTRACE`). Under `hidepid=2`, other users' processes are invisible altogether. So:
-- Each column carries **observed coverage**, e.g. `I/O: visible for 41% of CPU time`. It appears in the column header and in JSON.
-- Shares are never silently normalized over a visible subset. Invisible activity flows into the **unattributed** row, which is why that row exists.
-- The default energy model (§4.4) is driven by CPU time from `stat`, which is readable for all visible processes. That's a deliberate choice: it keeps energy attribution complete for the common unprivileged case.
+**Coverage** is computed, never assumed. A missing value is reported as `Missing(reason)`, never as zero.
 
-### 4.3 Sampling, threading, clocks, governor
+### 4.3 Sampling
+- Separate threads: the cheap tier runs at 1Hz, the expensive tier every 5s. Rendering never blocks on `/proc` reads.
+- **Interval classes:** `Normal | Suspended | TooLong | Invalid`, based on `CLOCK_BOOTTIME − CLOCK_MONOTONIC` growth. Only normal intervals feed rates and energy.
+- **Governor:** service levels of 1–5s (cheap tier) and 5–60s (expensive tier), with hysteresis. Self-cost covers all of avowatt's threads. If the minimum service level can't be met, the UI shows "degraded".
 
-- **Threads.** The cheap-tier sampler runs on its own thread at 1Hz. The expensive tier runs on a separate worker thread, so a stalled `smaps_rollup` read (it takes the target's `mmap_lock`) can't delay the cheap tier. Render loops only read the latest published `Snapshot` via `ArcSwap`. There is one writer, readers never see a torn frame, and nothing is "lock-free-ish."
-- **Clocks.** Every delta uses measured `CLOCK_MONOTONIC` intervals, not a nominal 1s. **Suspend detection:** if `CLOCK_BOOTTIME − CLOCK_MONOTONIC` grows, the interval spanned a suspend. That interval is discarded for rates and energy, and availability is re-probed.
-- **Time alignment.** RAPL/battery are read at the start and end of each cheap sweep. Per-process deltas are associated with the interval between consecutive sweep midpoints. The alignment error is bounded by sweep duration / interval and reported by `doctor`.
-- **Governor.** The sampler measures its own CPU time each tick. When over budget it reduces in this order: expensive-tier N → expensive-tier cadence (5s → 30s) → cheap-tier cadence. The footer shows the current mode (`sampler 0.3% · 1Hz · deep top-40/5s`).
+### 4.4 EnergyMeter
+- **Domain roles:** `CpuPackage`, `Cores`, `UncoreOrGraphics`, `Memory`, `Platform`. Relations are `Contains | Disjoint | Unknown`; only disjoint domains are added, and an unknown relation means no attribution for that domain.
+- On the dev machine (i7-1165G7), `package-0` contains `core` and `uncore`, and `psys` contains `package-0`. There is no DRAM domain. **Attribution uses package; psys is the platform view.**
+- **Per-domain counter state machine:** wrap via `max_energy_range_uj`, reset detection, a sanity ceiling, and re-probe on resume. Invalid intervals are marked invalid, never zeroed.
+- Battery `power_now` (while discharging) is a slow whole-platform reference. It is **never** used as a lock-in signal, because it updates only every ~1–2s.
 
-### 4.4 Energy: measurement and attribution
-
-#### 4.4.1 EnergyMeter (measurement)
-
-- **Domain hierarchy, no double counting.** sysfs nesting does not equal energy containment.
-  - `core`/`uncore` are *subsets* of `package`.
-  - `dram` sits under the package in sysfs but is *not* included in package energy.
-  - `psys`, where present, covers package, DRAM, and more of the platform.
-  - The meter therefore reports `package` and `dram` as additive, with `core`/`uncore` as breakdowns of package and `psys` as a separate platform view. It never sums across these relationships.
-- **Multi-socket.** Packages are summed. Attribution in v1 uses global shares, since cheap per-socket placement history isn't available. Documented limitation; eBPF fixes it later.
-- **Wraparound** via `max_energy_range_uj`.
-- **Stuck/clamped counters:** no advance over N busy ticks → `Unavailable(stuck)`.
-- **Hypervisor:** RAPL is untrusted by default when the `hypervisor` flag is present.
-- **Battery:** `power_now` while `status=Discharging`. It's whole-platform and noisy (display brightness, radios), so it's used for the **system headline**, not for per-process attribution.
-
-#### 4.4.2 EnergyModel (attribution) — a versioned boundary
-
-```rust
-trait EnergyModel {
-    fn id(&self) -> ModelId;                       // e.g. "cputime-v1"
-    fn requires(&self) -> Requirements;            // metrics + domains needed
-    fn attribute(&self, frame: &TickFrame, meter: &DomainEnergy) -> Attribution;
-}
-```
-
-Every attributed value carries `model_id`, and every model ships with a **validation report** (§7) stating its measured error on held-out workloads. A model is promoted to default only by evidence.
-
-**`cputime-v1` (default).** The boring, defensible baseline, the same family as Scaphandre's approach:
+### 4.5 Accounting (exact)
 
 ```
-for each additive domain d ∈ {package, dram}:
-    E_d_dyn = max(0, E_d − idle_floor_d)
-    process_energy_d(p) = E_d_dyn × cpu_time(p) / Σ cpu_time(all, incl. unattributed)
-graphics (uncore/PP1, if present and DRM stats available):
-    split by GPU engine time instead of CPU time, carved out of package first
+E        measured package energy in the interval (wrap-corrected)
+F        floor [W] × Δt
+E_dyn  = max(0, E − F)          E_base = E − E_dyn
+U_task = user + nice + system   (guest is inside user; steal, idle, iowait excluded)
+U_irq  = irq + softirq          U_obs = Σ visible task CPU     U_gap = U_task − U_obs
+U_all  = U_task + U_irq
+rows:  process p = E_dyn·u_p/U_all;  IRQ = E_dyn·U_irq/U_all;  unattributed = E_dyn·max(0,U_gap)/U_all
+       baseline = E_base;  residual (signed) = E − Σ rows
 ```
 
-**`perf-v1` (experimental, opt-in).** Package split by cycles, DRAM by LLC misses, the approach Kepler and PowerAPI take. It accounts for frequency and memory-boundness better than CPU time, and it fixes nothing about hybrid P/E cores. It becomes the default only if its validation report beats `cputime-v1` on held-out workloads.
+- Rows sum to measured energy by construction. The residual is always shown.
+- **Floor (watts):**
+  - Accepted floor: from `avowatt calibrate --idle`, after the user confirms the machine is idle, and only if the coefficient of variation over 60s is below 5%. Stored per power state (AC or battery).
+  - Provisional floor until then: the session minimum. It is always at least the true floor, so it can only under-attribute.
+- **Labels:** the headline says "CPU package power". Every value states power vs energy, the interval, the domain, the source, and the model.
 
-**Common to all models:**
-- **Idle floor** is never attributed by default. It is a **"system baseline"** row.
-  - Sources, in order: a calibrated value (§5.3); a first-run idle probe; a trailing-24h p5 in daemon mode.
-  - `--attribute-baseline` exists for chargeback use.
-- **Unattributed** = `/proc/stat` CPU time − Σ observed processes − Σ reaped-child deltas. It covers short-lived processes, hidden processes, and IRQ time charged elsewhere. It's a row, and it receives its share.
-- **No I/O energy term, no PSS term.** RAPL doesn't see devices, and resident size doesn't predict DRAM power.
-- **Documented limits:**
-  - Hard-IRQ time is charged to whichever task was running; softirq often lands on `ksoftirqd`.
-  - Writeback is charged to kernel threads.
-  - Hybrid cores make a CPU-second cost differ by core type.
-- **Conservation invariant:** Σ processes + kernel + self + unattributed + baseline = measured domain energy, every interval. It's tested (§7) and shown as a footnote in `explain`.
+### 4.6 Attribution models
+- **`cputime-v1`** (default): package dynamic energy split by CPU time. It answers "whose share?" and nothing more. It does not attribute DRAM.
+- **`cycles-v1`** (exploratory): package energy split by cycles where perf covers the process. The rest is split by CPU time, and the output labels it as a mixed population.
+- Attribution is **descriptive accounting**. Savings claims come only from intervention (§5).
 
-#### 4.4.3 Energy sources and what the UI shows
+### 4.7 Advisor: rules, regime, and verified effects
 
-| Source | System headline | Per-process energy column |
-|---|---|---|
-| **RAPL (trusted)** | Measured package+DRAM watts, baseline vs dynamic | Shown in joules/watts, labeled with `model_id` |
-| **Battery only** (laptop, no RAPL access) | Measured platform watts (while discharging) | **Hidden.** Per-process energy would be CPU share with a unit attached |
-| **None** | "No energy sensor" | **Hidden.** The CPU column already is the ranking. No TDP model, no invented error bars |
+Every recommendation carries five fields:
 
-The type system enforces this. Model output is `Attributed<Joules>`, which carries `source` and `model_id`. With no measured source, there is no `Joules` value to produce. Scorers and history comparisons refuse to combine values from different sources or models without an explicit, visible conversion. The fleet and history features depend on that.
-
-### 4.5 Scoring
-
-Normalized composite score with user-configurable weights. It's a convenience, not a claim, and every dimension is independently sortable. Scores are invariant under permutation of the process list (tested).
-
-### 4.6 Rules and actions
-
-```rust
-trait Rule: Send + Sync {
-    fn id(&self) -> &'static str;
-    fn requires(&self) -> Requirements;      // metrics, min window, coverage
-    fn evaluate(&self, w: &Window) -> Vec<Recommendation>;
-}
-```
-
-A rule with unmet requirements is listed as **inactive, with a reason** (`explain --rules`).
-
-**Rules, specified correctly this time:**
-- **Idle-but-resident.**
-  - Trigger: USS > X MB, CPU < 0.5% over ≥ 10 min (tick quantization makes shorter windows noise), no block I/O.
-  - Message: "closing would free ≈ USS." PSS is never presented as reclaimable.
-- **Spin loop.**
-  - Trigger: high CPU with ~zero **voluntary** context switches **summed across threads**, from the expensive tier.
-  - It means the process "never blocks." Nonvoluntary switches are ignored because preemption causes them anyway. Syscall counts are not observable from `/proc`, and the rule doesn't claim them.
-- **Polling storm.**
-  - Trigger: high per-thread run count (`schedstat`) at low CPU, meaning the process wakes often and does little, which keeps cores out of deep C-states.
-  - True wakeup attribution needs tracepoints, so it moves to the eBPF milestone.
-- **Restart loop.** Repeated short-lived identities with the same `exe`, or a high child-reap rate on one parent.
-- **Thermal correlation** *(stretch)*.
-
-**Actions are typed, not shell strings:**
-```rust
-enum Action { Signal { target: Identity, sig: Signal }, Renice { target: Identity, nice: i32 }, CgroupFreeze { path: CgroupPath } }
-```
-- Execution opens a **pidfd**, re-verifies `start_time` through it, and uses `pidfd_send_signal`. A PID recycled between render and `--apply` gets nothing.
-- No command line is ever built from `comm`/`cmdline` and handed to a shell. Any displayed "equivalent command" is rendered with argv quoting, for display only.
-- `--apply` requires `--yes` and only targets processes the user could signal anyway.
-
-## 5. Interfaces
-
-### 5.1 CLI
-```
-avowatt top                      # live TUI
-avowatt top --once --json        # scripting (schema unstable in 0.x, versioned)
-avowatt record -o run.wwr        # raw measurements only: per-process features, RAPL, battery, manual wall readings
-avowatt replay run.wwr --model perf-v1   # recompute derived numbers from raw with any model
-avowatt report --since 10m
-avowatt explain <pid> | --rules
-avowatt validate                 # run the attribution validation protocol (§7) on this machine
-avowatt calibrate                # idle floors + outside-RAPL residual with a wall meter
-avowatt doctor                   # sources, trust, coverage, hidepid, cgroups, alignment error, model in use
-avowatt debug capture            # sanitized /proc+/sys snapshot for bug reports
-avowatt setup-access             # prints/applies the opt-in powercap grant (§8)
-```
-
-### 5.2 TUI (`ratatui`) — visual design
-- Dark-first and restrained. Energy has its own amber→red channel, distinct from CPU (blue) and I/O (green).
-- 5-minute sparklines on every row.
-- **Headline panel:** measured system power (baseline / dynamic), **source + model badge** (`RAPL · cputime-v1`), and the top-3 recommendations.
-- **Pinned synthetic rows**, visually distinct from processes: *system baseline*, *unattributed*, *kernel*, *avowatt (self)*. Together they visibly add up to the measured total.
-- **Coverage in column headers** (`I/O ⓘ 41%`), plus a banner under `hidepid`.
-- The footer shows sampler overhead and governor mode.
-- **Untrusted text is sanitized before rendering.** Process names and cmdlines are process-controlled and can carry terminal escape sequences (title changes, OSC 52 clipboard writes). C0/C1 controls and bidi overrides are stripped or replaced before anything reaches the terminal.
-- Keys `? / s e`, borrowed from `btop`/`bottom`.
-
-### 5.3 Calibration (`calibrate`)
-
-Requires a wall meter. It produces per-domain **idle floors** and the **outside-RAPL residual** (wall − RAPL: PSU loss, storage, display, fans), reported as *platform overhead*. It fits no attribution weights; that is the job of `validate` and the model reports.
-
-**Protocol rules:**
-- Stages are long enough to absorb smart-plug lag, and they're aligned by explicit transition markers.
-- Laptops must be either discharging, with `power_now` as the reference, or at 100% charge, because charging confounds wall readings.
-- Raw stage data is saved in `.wwr` format, so a model change never invalidates a user's calibration run.
-
-### 5.4 Export
-- `.wwr` raw records: versioned and kept compatible from 0.1. This is the long-lived artifact.
-- JSON: every energy value carries `source`, `model_id`, and coverage. The schema is unstable until 1.0.
-- Prometheus `/metrics`, daemon mode only, opt-in, **binds 127.0.0.1 by default**. Labels include `source` and `model_id` so dashboards can't mix them.
-
-### 5.5 Sampler/frontend split
-Two frontends sampling at once (TUI + exporter) means double overhead and inconsistent numbers.
-- **≤0.x:** frontends embed the sampler.
-- **1.x:** `avowattd`, the unprivileged sampler daemon, publishes snapshots over a unix socket. `top` attaches to it if the socket exists and falls back to in-process sampling if not.
-
-The `Snapshot` is already an immutable value, so this is a transport change, not a redesign.
-
-## 6. Tech stack
-
-**Rust.** Overhead is dominated by syscalls and kernel-side proc text generation, which no language changes, and GC pauses are not a real issue at this heap size. Rust is chosen for these reasons instead:
-- A single static binary with no runtime.
-- Small, predictable memory.
-- Typed modeling (`Attributed<Joules>`, typed actions) catches the errors that matter here.
-- `ratatui` is the best TUI toolkit available.
-
-Supporting crates: `clap`, `serde`, `arc-swap`, `tracing`, `perf-event2`/raw `perf_event_open`, `rustix` for `openat`/`pidfd`.
-
-**M0 spike (Python, throwaway, 2–3 weeks).** Run on an Intel laptop, an AMD desktop, and an ARM board, each with a wall meter, plus a hybrid-core Intel machine if available.
-- Implement `record` first, including perf counters, RAPL per domain, and battery.
-- Measure per-process sampling cost on real `/proc`: open/read/close vs held-fd `pread`, and `smaps_rollup` cost on browsers and JVMs. This sets the real NFR numbers.
-- Run the validation protocol (§7) for `cputime-v1` vs `perf-v1`.
-- Measure the outside-RAPL residual and the typical unattributed fraction.
-- Output: `docs/energy-methodology.md` with real numbers. If CPU-time attribution is good enough for the target workloads, that is a publishable result.
-
-## 7. Testing strategy
-
-| Layer | Approach |
+| Field | Meaning |
 |---|---|
-| **Unit** | Collectors read from an injectable root (`ProcFs::at(path)`), so fixture trees in `tests/fixtures/` replace `/proc` and `/sys` completely. These tests are environment-independent; real-environment variance is covered by the matrix below |
-| **Lifecycle/contract** | Exit between `stat` and `io`; PID reuse behind a held fd; exec mid-sample (`comm` changes); zombies; kernel threads; `EACCES` → `NotObservable` (never zero); partial reads. One bad process never fails a tick |
-| **Invariants (`proptest`)** | **Energy conservation** every interval; counter wraparound at random points; identity change resets baselines; permutation invariance of scores; no NaN/Inf/negatives; zero-length intervals |
-| **Untrusted-string safety** | Fuzz and property-test the sanitizer with escape sequences, OSC 52, bidi overrides, invalid UTF-8, and huge cmdlines, in both TUI and JSON output. `comm` containing `) (` and spaces goes through the `stat` parser |
-| **Action safety** | Typed actions never reach a shell; `--apply` without `--yes` is refused; PID recycled between plan and apply → no signal sent (tested with a real fork/exit loop) |
-| **TUI** | Snapshot tests with ratatui `TestBackend` across widths, themes, coverage states, and source states (RAPL / battery / none) |
-| **CLI/schema** | Golden JSON per `schema_version`, `.wwr` read-compat tests for every past raw version, exit-code tests |
-| **Differential** | CPU and RSS fields against `procps` on live systems |
-| **Clocks** | Injected `BOOTTIME`/`MONOTONIC` discontinuities (suspend), CPU hotplug |
-| **Performance** | Relative regression gating on instruction counts (`iai-callgrind`), which is stable on shared CI. **Absolute** budget checks run on a dedicated runner against live `/proc` with a real process farm (600 / 3,000 / 10,000 processes; 0 / 50 / 1,000 spawns/s) |
-| **Soak** | 24h+ under churn on the dedicated runner: flat fd count, flat RSS, bounded identity table, correct RAPL wrap |
-| **Environment matrix** | `virtme-ng`/QEMU across kernels 5.4/5.10/5.15/6.1/6.6/latest + distro kernels (Ubuntu with AppArmor, Fedora with SELinux enforcing, Alpine, Arch). Crossed with cgroup v1/hybrid/v2, hidepid 0/1/2, `perf_event_paranoid` levels, container vs host PID namespace, WSL2. Asserts `doctor` output and coverage, not just "no crash" |
-| **Privilege matrix** | UID A observing UID B; unprivileged; powercap group granted; root. Asserts coverage numbers and that nothing is reported as zero when it is unobservable |
-| **Real arm64 hardware** | Raspberry Pi 5 and Graviton. The no-RAPL path is the *main* path there. Emulation is fine for correctness, meaningless for performance |
-| **Attribution validation** | **Solo vs co-located additivity**, on held-out real workloads (kernel compile, ffmpeg encode, pgbench, scripted browser session), never on calibration loads. Run each workload alone and measure its dynamic RAPL energy, which is ground truth because only it is active. Then run them in pairs and compare each one's attributed energy against its solo measurement. Wall-meter comparisons are used only at system level, with the calibrated residual model. Each model version publishes its error table |
-| **Fleet field fixtures** | `debug capture` (sanitized, hashed names) → confirmed bugs become permanent regression fixtures |
+| `share` | Attributed energy (`cputime-v1`): "this process got X% of dynamic package energy" |
+| `predicted_saving` | From lock-in ρ̂ (with CI) if it has been measured; otherwise `unverified` |
+| `verified_saving` | From `avowatt verify` switchback (with CI) if run |
+| `regime` | `binding` or `headroom`, from PowerLimits |
+| `task_kind` | `continuous` or `finite` (heuristic: known batch executables plus a user override) |
 
-**CI security.** RAPL and validation jobs run on a dedicated lab machine, scheduled or on protected branches only. Fork PR code never runs on hardware that holds privileges.
+**Regime rules.** The thresholds are set from E1/E2 results, so the experiments literally write the product's rules:
+- **Finite job and binding regime:** "Throttling will likely not save energy; it will finish later. Consider letting it finish, or lowering the power limit instead."
+- **Continuous background process:** stop/throttle advice is ranked by `verified_saving`, then `predicted_saving`, then `share`, and the source used is always shown.
 
-## 8. Packaging, distribution, privilege, supply chain
+**Descriptive rules** (missing evidence makes a rule inactive, never zero):
+- Idle memory holder (USS-based, "may release up to …").
+- CPU-bound without blocking.
+- Frequent-scheduling candidate (marked heuristic: lock-in is the wrong instrument for wakeups).
+- Possible restart churn.
 
-**Artifacts**
-- **Distro packages** (`.deb`, `.rpm`, AUR) are built **against glibc**, so NSS works and SSSD/LDAP users resolve to names.
-- A **static musl** tarball is the universal fallback. It's documented to show numeric UIDs where `/etc/passwd` doesn't have the user.
-- Both `x86_64` and `aarch64`.
-- A **signed apt/rpm repository**, so there's an update channel rather than one-off downloads.
-- **Supply chain:** checksums plus cosign (keyless) signatures on every release artifact; SBOM via `cargo-cyclonedx`; build provenance via GitHub artifact attestations.
-- **Install script:** installs unprivileged to `~/.local/bin`. Privileged setup is never bundled into `curl | sh`; it's a separate, explicit `sudo avowatt setup-access`.
-
-**Privilege model.** The main binary never holds capabilities. Most of the tool parses process-controlled data, and a privileged parser is a disclosure primitive waiting for a bug.
-
-| Need | Mechanism | Notes |
-|---|---|---|
-| RAPL `energy_uj` (root-only since the Platypus fix, CVE-2020-8694) | **Opt-in** udev rule on `SUBSYSTEM=="powercap", ACTION=="add"` that runs a tiny script to `chgrp avowatt` + `chmod g+r` the zone's `energy_uj`. udev `GROUP`/`MODE` keys only apply to device nodes, hence `RUN`. Fires on every boot and on module reload | **Threat model in `setup-access` output and docs:** group members regain access to a power side channel that can leak secrets from other processes at high sampling rates. Fine on single-user machines; **not recommended on multi-tenant hosts** |
-| Multi-tenant hosts *(1.x)* | `avowatt-energyd`: a tiny privileged helper (only reads powercap; ~200 LOC; systemd-hardened) that serves **≥1s-averaged, quantized** energy over a unix socket | Useful for profiling, useless for a side-channel attack. Unprivileged clients use it instead of sysfs |
-| Other users' `io`/`smaps`/fdinfo | Not granted by default. Unprivileged users see coverage % instead | Seeing everything requires `CAP_SYS_PTRACE` |
-| Host-wide daemon / exporter / k8s | `avowattd` runs as a dedicated system user with `AmbientCapabilities=CAP_SYS_PTRACE` + group powercap access, plus systemd hardening (`NoNewPrivileges`, `ProtectSystem=strict`, `SystemCallFilter`, `RestrictAddressFamilies=AF_UNIX AF_INET`) | **Stated plainly:** host-wide observation is a privileged component. In Kubernetes it's a privileged DaemonSet with `hostPID` and `/sys/class/powercap` mounted, like Kepler and Scaphandre |
-| perf counters for the experimental model | Within existing `perf_event_paranoid` permissions only | No `CAP_PERFMON` on the binary. Revisit only if `perf-v1` earns default status, and then via the daemon |
-
-`CAP_SYS_RAWIO`, MSR access, `CAP_DAC_READ_SEARCH`, and file capabilities on the main binary are all **not used**.
-
-## 9. Documentation
-
-- `README.md`: a 30-second quickstart, the screenshot, and the **source/model badge explained** above the fold.
-- `docs/energy-methodology.md`: domains, per-model formulas, baseline, unattributed, conservation, limits, and **each model's validation table**.
-- `docs/security.md`: the privilege table, the Platypus threat model, the action-safety design, the terminal sanitization.
-- `docs/prior-art.md`: an honest comparison with powertop, Scaphandre, Kepler, and PowerAPI.
-- `docs/architecture.md` (this document); man pages from `clap`; `CONTRIBUTING.md` documenting the four extension points (collectors, EnergyModel, Rule, Action).
-
-## 10. Milestones and roadmap
-
-| Milestone | Contents | Exit criterion |
-|---|---|---|
-| **M0** | Prior-art reading; Python spike: `record`, cost measurement, validation of `cputime-v1` vs `perf-v1` | Methodology doc drafted with real error numbers; NFR numbers set from measurement |
-| **M1** | Rust core: registry, collectors, meter, `cputime-v1`, `record`/`replay`, `doctor`, `top --once --json` | Conservation + lifecycle + privilege matrix green |
-| **M2** | TUI, rules, typed actions | Snapshot tests; action-safety tests; dogfooded for 2 weeks |
-| **M3** | Packaging, signed repo, supply chain, docs | **1.0:** JSON schema frozen; default model's validation table published |
-| **1.x** | `avowattd` + exporter, `avowatt-energyd`, eBPF exit/wakeup accounting (daemon mode), `perf-v1` promotion if earned | |
-| **2.x** | k8s DaemonSet, web dashboard, scheduled reports, GUI, research device-energy models calibrated against the outside-RAPL residual | |
+**Actions:** `Signal` only, on the user's own processes. The flow is `pidfd_open`, then verify `start_time`, then `pidfd_send_signal`. Commands are never built as shell strings.
 
 ---
 
-## 12. Revision log
+## 5. Intervention layer
 
-**Rev 2** (Review 1): removed the I/O energy term; per-domain attribution; idle-floor subtraction; relative-only degraded mode; split collector traits; dirfd reads; unattributed row; adaptive sampling; hidepid/cgroup/RAPL-variance testing; correct privilege mechanisms; Platypus threat model.
+### 5.1 Estimands (stated precisely)
 
-**Rev 3** (Reviews 2 and 3):
-
-| Point | From | Disposition |
+| Symbol | Definition | Instrument |
 |---|---|---|
-| Energy attribution needs a versioned model boundary, separated from measurement | R2 | **Adopted.** `EnergyMeter` / `EnergyModel` split; models carry ids and validation reports |
-| CPU-time is the defensible default; multi-factor should be experimental until validated | R2 | **Adopted.** This reverses Rev 2, which made perf the high-confidence default. `cputime-v1` is default; `perf-v1` is promoted only by evidence |
-| CPU time is the wrong unit (frequency/IPC) | R3 | **Partly adopted.** True, which is why `perf-v1` exists. It isn't the default until validation shows it helps, and it has visibility problems unprivileged |
-| RAPL domain hierarchy, double counting, psys, multi-socket, time alignment | R2 | **Adopted** (§4.4.1, §4.3) |
-| Battery `power_now` as an unprivileged measured source | R3 | **Adopted.** Used for the system headline only, because it's whole-platform and noisy |
-| Degraded-mode ranking adds nothing over the CPU column | R3 | **Adopted.** The per-process energy column is hidden without RAPL. Rev 2's "relative index" was CPU% renamed |
-| Confidence must be a type, not a label | R3 | **Adopted.** `Attributed<Joules>` with source + model; no Joules without a measured source |
-| `Sample` undefined; counters vs gauges | R2, R3 | **Adopted.** Typed `MetricDesc` with kinds; generic rate computation |
-| Missing process discovery/identity component; eviction; tracked-table cap | R2, R3 | **Adopted.** `ProcessRegistry` |
-| Torn snapshots; "lock-free-ish" is not a design | R2, R3 | **Adopted.** Immutable per-tick `Snapshot` via `ArcSwap`; separate sampler threads |
-| Pipeline is a fan-in, not linear | R2 | **Adopted.** Diagram redrawn |
-| Sampler/UI split; double sampling | R3 | **Adopted, phased** (§5.5) |
-| "Plugins" overstated | R2, R3 | **Adopted.** Called extension points now |
-| `stat` `comm` parsing hazard; baseline reset on identity change; `USER_HZ`; hotplug normalization | R2 | **Adopted** |
-| `EACCES` ≠ gone; unprivileged visibility silently skews shares | R2, R3 | **Adopted.** `NotObservable`, coverage %, unattributed row. The default model uses only universally readable `stat` |
-| `status`/`schedstat` per-process counters cover the leader thread only; no wakeups/syscalls in `/proc` | R3 | **Adopted.** Per-thread expensive tier; rules re-specified; wakeups deferred to eBPF |
-| Tick quantization makes low-CPU rules noise | R3 | **Adopted.** Longer windows; ns schedstat for candidates |
-| Suspend/clock handling | R3 | **Adopted** |
-| PSS not reclaimable; USS; SwapPss | R2 | **Adopted** |
-| `--apply` hits recycled PIDs; shell strings are an injection surface | R3 | **Adopted.** Typed actions, pidfd + re-verify, no shell |
-| Terminal escape injection via process names | R3 | **Adopted.** The single most important security catch in either review |
-| Keep fds open + `pread` | R3 | **Adopted as a measured optimization**, with fd-budget fallback |
-| smaps stalls on `mmap_lock`; reads on own thread | R3 | **Adopted** |
-| Rust justified by GC pauses is the wrong argument | R3 | **Adopted.** Rationale rewritten |
-| Absolute CI overhead gates will flake | R2, R3 | **Adopted.** Instruction-count gating + dedicated runner |
-| Wall-vs-RAPL validation is incoherent; in-sample validation is circular | R2, R3 | **Adopted.** Solo-vs-co-located additivity on held-out workloads (my addition); wall used only at system level |
-| Soak, churn, TUI snapshot, golden schema, differential, permission matrix, SELinux/AppArmor/WSL2, real arm64 | R2, R3 | **Adopted** |
-| Self-hosted privileged runner + fork PRs | R3 | **Adopted.** Lab machine, protected/scheduled only |
-| udev `MODE` doesn't apply to sysfs attributes | R3 | **Adopted.** Also switched from Rev 2's tmpfiles rule to udev `RUN`, because a boot-time tmpfiles rule can race the RAPL module loading |
-| `setcap` on the main binary is the wrong boundary | R2, R3 | **Adopted, went further.** The main binary holds no capabilities at all, including Rev 2's `cap_perfmon` |
-| musl breaks NSS | R3 | **Adopted.** glibc distro packages; musl tarball as fallback |
-| `curl \| sh` would be a root installer | R3 | **Adopted.** Unprivileged install; privileged setup separate |
-| Signing, signed repo, SBOM, provenance | R2, R3 | **Adopted** |
-| Exporter must bind localhost | R2 | **Adopted** |
-| Container/k8s is a privileged component; say so | R2, R3 | **Adopted** |
-| Calibration regression is statistically broken | R3 | **Already moot in Rev 2** (no weights fitted). Rev 3 adds plug lag, transition markers, and the charging confound |
-| Freeze data model before validation = 6-month risk; build the recorder first | R3 | **Adopted.** `.wwr` raw format stable, derived schema unstable until 1.0, `replay` recomputes; M0 builds `record` first |
-| Prior art; novelty overclaimed | R3 | **Adopted.** §1 table, `docs/prior-art.md`, M0 reading |
+| **ΔP(i, a)** | Effect on mean package power of applying action *a* (stop, or throttle to 50%) to process *i*, at the current operating point, including co-runner responses | Switchback A/B (outcome) |
+| **ΔE(i, a)** | Effect on package energy to complete the fixed work set | Static-action runs to completion |
+| **ρᵢ** | Slot-scale effect of PRBS throttling of *i* on package power (reduced form) | Lock-in (fast **predictor** of ΔP) |
+| κᵢ = ρᵢ/πᵢ | Power per unit of throttled target CPU | Lock-in; **descriptive only**, shown only with a strong first stage |
 
-**Where I disagreed or refined:**
-- *R2: "ptrace_scope=1 on Ubuntu blocks other users' `io`/`smaps`."* The effect is real, the cause is misattributed. Yama's `ptrace_scope` only governs ptrace *attach*. Reading `/proc/<pid>/io` is gated by the ptrace read-mode access check: same UID, or `CAP_SYS_PTRACE`. The fix is the same; the test matrix varies UIDs rather than `ptrace_scope`.
-- *R3: "Fixture tests won't run identically in CI containers."* Unit tests read from an injected root, not `/proc`, so they are environment-independent by construction. The concern is right for integration tests, which is what the VM/container matrix is for.
-- *R3: `pidfd_open` + re-check `start_time` after the last read, for reads.* A `/proc/<pid>` dirfd (or held file fds) is stronger for reads, since every read is bound to the original task and there is no window. pidfd is the right tool for *signaling*, and it's used there.
-- *R3: "Don't publish a JSON schema until the model stabilizes."* Refined: publish the **raw** `.wwr` format early and keep it compatible; keep the derived schema unstable until 1.0. Users get durable data without the project committing to a premature model.
+These measure **the effect of an action**, not "the process's intrinsic energy". Rev 4 controlled for other processes' utilization, which is post-treatment and biases the estimate; that adjustment is removed. ρ deliberately includes displacement.
 
-**Added beyond all three reviews:**
-- DRM fdinfo GPU engine time as the driver for the graphics energy domain, which stops iGPU-heavy processes from being misattributed by CPU time.
-- RAPL sysfs nesting ≠ energy containment (DRAM is nested but not included).
-- Solo-vs-co-located additivity as the per-process ground-truth validation.
-- The pinned *kernel* and *self* rows completing the conservation picture.
+### 5.2 Actuator
+- **Primary:** a dedicated child cgroup with `cpu.max`, using a **10 ms bandwidth period** so every slot spans many periods. The kernel default is a 100 ms period, which would line up with 100 ms slots and create artifacts.
+- **Secondary:** `SIGSTOP`/`SIGCONT`, used for comparison and fallback.
+- **Safety:**
+  - Explicit opt-in per target.
+  - Depth and duration limits.
+  - Restore on exit, on signals, and from a panic hook.
+  - A watchdog child process that restores the target if avowatt dies.
+  - A `SIGKILL` restore test in CI.
+
+### 5.3 Lock-in predictor
+- A maximal-length PRBS with an independent seed per target. Slot length is chosen by E0 from 250 / 500 / 1000 ms.
+- RAPL `energy_uj` is read every 10 ms. Its effective update rate and quantization are characterized in E0.
+- **Estimator:** reduced form `P_k = b + ρ·c_k + trend_k + Σ other codes + ε`, with first stage `u_k = a + π·c_k + …`.
+  - Uncertainty from a moving-block bootstrap.
+  - An estimate is valid only if F > 10 (for κ) and the CI half-width is below 25% of ρ.
+- **Output:** predicted ΔP for a throttle action, with its CI. It's calibrated against switchback outcomes in E2: if predictions don't track outcomes, the advisor stops using them.
+
+### 5.4 Switchback A/B (`avowatt verify`)
+- Alternate randomized `action / no-action` blocks: 60s each, with the first 10s of every block discarded as transition. At least 12 pairs.
+- Report realized ΔP (package and psys) with a paired-bootstrap CI.
+- The same engine measures outcomes in the experiments.
+
+### 5.5 Power-limit control (experiment harness only, root)
+- Read the original PL1/PL2 on both interfaces, write the experiment value, and **verify it took effect**: package power must converge to the limit under all-core load.
+- Stop thermald/DPTF during runs and record its state. Always restore the original limits (trap plus watchdog).
+- **If limits can't be controlled or verified,** use the natural binding regime on battery with all-core load. If that can't be verified either, H1/H2 are dropped (not simulated with CPU quotas) and H3 becomes the sole primary.
+
+### 5.6 Known limits
+- Results describe local effects at the tested operating points on this machine.
+- Interactive processes are excluded from automatic intervention (a selection bias, stated).
+- Wakeup-driven costs are invisible to throttle-based instruments; they are a roadmap item with a different design.
+- One-machine results don't generalize to other hardware without replication.
+
+---
+
+## 6. Recorder (`.wwr`)
+
+- **Format:** a directory (or zip) of `manifest.json` plus Parquet tables (`process_samples`, `thread_samples`, `rapl_raw`, `power_limits`, `battery_raw`, `actuation_log`, `events`).
+- **Manifest:** a capability map, RAPL topology with roles and relations, wrap ranges, the power-limit state over time, environment (AC/battery, governor, thermald, brightness), kernel facts, the floor, the tool version, and the protocol id and seed for experiments.
+- **Provenance per row:** identity, monotonic time, interval class, and quality.
+- `replay --model M` runs only when the recording's capabilities satisfy M's requirements. Old versions are read by versioned decoders.
+
+---
+
+## 7. Experiments
+
+All experiments run from checked-in protocols (`experiments/protocols/*.toml`) with seeded randomization.
+
+**Controls for every run:**
+- Battery or AC fixed per protocol; brightness fixed; Wi-Fi off unless the workload needs it.
+- Cooldown until package temperature is within 2°C of a fixed start temperature.
+- Randomized order; background services documented.
+
+### E0: Actuator validity gate (days 1–3)
+- **Day 1, power-limit check:** can PL1 be written, does it take effect, is thermald interfering? The answer decides the H1/H2 path (§5.5).
+- **Known-signal recovery:** a synthetic scalar loop and an AVX2 loop under known PRBS. Pass: CI half-width < **20%** of the effect within 60s.
+- **Actuator invariance:** `cpu.max` vs `SIGSTOP`; slot lengths 250 / 500 / 1000 ms; dose 25 / 50 / 75%.
+- **Placebo codes:** a code is generated but not applied. Pass: the CI covers 0 in ≥ 95% of runs.
+- **Outcome:** lock-in is used as the E2 predictor only if it passes. If it fails, the intervention-informed policy uses a short switchback pre-phase instead, so **H3 survives a lock-in failure**. The failure itself is reported as a methods result.
+
+### E1: Displacement and endpoints (H1, H2)
+- **Pairs:** 4 target / co-runner pairs from {scalar, AVX2, AVX-512, pointer-chase, zstd compression, fixed `ffmpeg` encode, fixed `cargo build`}, pinned to **disjoint physical cores** via the SMT sibling map.
+- **Conditions:** 4 pairs × 3 binding PL1 levels = **12 conditions**, plus an uncapped manipulation-check control for each pair.
+- **Measurements:**
+  - Power effect via switchback (≥ 12 pairs per condition).
+  - Fixed-work energy via ≥ 6 randomized static-throttle and no-throttle runs to completion.
+  - Co-runner throughput, frequency, package, core, uncore, and psys.
+- Roughly 5–7 days of runs.
+
+### E2: Decision regret (H3)
+- **Mixes:** 10 held-out mixes of 3 processes, **drawn at random** from the component library by a pre-registered generator (not hand-picked, so they can't be rigged toward lock-in). 2 of the 10 are realistic: compile + browser replay + sync client; encode + chat app + browser.
+- **Policies:**
+  - **P_cpu:** largest CPU share.
+  - **P_cyc:** largest cycle share (exploratory).
+  - **P_int:** largest predicted saving from lock-in, or from a short switchback pre-phase if E0 failed.
+- **Oracle split (avoids winner's curse):** each candidate action is measured on independent **oracle runs** to pick the best action. Policies decide from pre-phase data only. Regret is computed on fresh **evaluation runs**.
+- **Regret** = (E_policy − E_best) / E_best, per mix, on the pre-registered endpoint for that mix (ΔP for continuous mixes, ΔE for finite ones). The **median across mixes** is the H3 statistic.
+- Roughly 7–10 days.
+
+### Secondary analyses (exploratory, labeled as such)
+- **Package vs psys:** how often does the action preferred under package power differ from the one preferred under psys?
+- κ dispersion across components (descriptive).
+- Calibration of lock-in predictions against switchback outcomes.
+
+### Statistics
+- Primary tests are only H1–H3; everything else is exploratory, with no multiplicity-adjusted claims.
+- Paired bootstrap CIs (10k resamples), seeded.
+- Measurement noise (RAPL quantization, update jitter) is characterized in E0. Effects below it are reported as unresolved.
+
+### Pre-registration and failure plan
+- `experiments/PREREGISTRATION.md` (hypotheses, endpoints, thresholds, mix generator, exclusion rules) is committed before any E1/E2 data. Deviations are logged there.
+- **Fallback paper if lock-in fails E0, or E1/E2 are inconclusive:** *"When process-level energy interventions fail: actuator dependence, power-budget displacement, and the limits of attribution-based advice."* It contains the validity map, the capped and uncapped outcomes, and the abstention rules the advisor adopts.
+
+---
+
+## 8. Reproducibility
+
+- `make reproduce` downloads the archived `.wwr` dataset (with a DOI) and regenerates every number, table and figure in `report/`. The analysis environment is pinned in `analysis/uv.lock`.
+- `avowatt lockin selftest` runs E0's known-signal test in 60s on any RAPL machine.
+- `avowatt verify` lets any user rerun the switchback A/B on their own processes.
+
+---
+
+## 9. Testing (prioritized)
+
+1. **Accounting:** a fork / burn / exit / reap workload checks for double counting. Also below-floor intervals, negative `U_gap`, guest/steal handling, and residual bounds.
+2. **Conservation property tests,** including injected tiny wrap ranges.
+3. **Topology fixtures** from real sysfs trees (this machine, Intel server with DRAM, AMD, multi-socket, psys-only, unknown relation). Also PowerLimits with both `intel-rapl` and `intel-rapl-mmio` present.
+4. **Intervention:**
+   - Estimator tests on synthetic signals with known ρ, drift, and cross-talk.
+   - A bootstrap CI coverage simulation.
+   - The placebo-code null.
+   - A `SIGKILL` mid-run restore test for both actuators.
+   - Restoration of PL1 limits after harness crashes.
+5. **Lifecycle:** exit between reads, PID reuse behind held fds, exec mid-sample, `EACCES` as `NotObservable`.
+6. **Untrusted input fuzzing:** the `stat` parser, the terminal sanitizer (escape sequences, OSC 52, bidi), the `.wwr` decoder, and protocol files.
+7. **Action safety:** deterministic identity-mismatch injection plus a real fork-churn stress test.
+8. **TUI** snapshot tests; golden JSON; CLI exit codes.
+9. **Performance:** instruction-count gating plus a live `/proc` syscall-count benchmark.
+10. **Environment (pairwise):** kernel (oldest supported, LTS, latest) × cgroup (v2, hybrid) × hidepid (0, 2) × namespace. Release-blocking: Ubuntu LTS and Fedora. Tested on 6.1+; the dev machine's 5.15 is supported best-effort.
+
+---
+
+## 10. Packaging and privilege
+
+- `.deb` (glibc) and a static musl tarball. GitHub Releases with SHA-256 checksums, cosign signatures, and an SBOM.
+- The install script is unprivileged.
+- **RAPL read access** (opt-in): `sudo /usr/libexec/avowatt/setup-access`, a root-owned, package-installed helper. A udev rule on powercap `add` runs the root-owned `/usr/libexec/avowatt/powercap-grant`, which checks that the path resolves under `/sys/class/powercap/*/energy_uj`.
+- **Threat model:** this reduces but does not eliminate the Platypus (CVE-2020-8694) side-channel risk. Not recommended on multi-tenant hosts.
+- The main binary holds **no capabilities**. `verify` and lock-in act only on the user's own processes, or through a delegated cgroup. **Power-limit writes exist only in the experiment harness**, which runs as root, explicitly, and always restores.
+
+---
+
+## 11. Roadmap (designed, not built)
+
+- A daemon with an authenticated socket, plus a localhost exporter.
+- A wakeup-cost study using controlled A/B and eBPF `sched_wakeup` (lock-in can't remove wakeups).
+- A learned action-selection policy trained on intervention outcomes, with leave-one-mix-out evaluation.
+- Transferability of κ across co-runners; SMT placement effects.
+- Cross-machine replication on 1–2 machines (replaces Atlas-lite).
+- GPU attribution; energy budgets; Kubernetes; a signed apt repo.
+
+---
+
+## 12. Milestones
+
+| | Deliverable | Exit criterion |
+|---|---|---|
+| **M0** | Literature search (§2); Python pilot of E0, including the day-1 PL1 check | Gate passed, or the pivot decision is written down |
+| **M1a** | Rust: registry, cheap collectors, recorder, lifecycle tests | Green |
+| **M1b** | EnergyMeter, PowerLimits, accounting, `cputime-v1`, `doctor`, CLI | **Assignment minimum met** |
+| **M2** | Actuator, switchback, `verify`, lock-in in Rust; TUI, advisor | Restore tests green; `verify` reproduces the M0 pilot |
+| **M3** | Pre-registration committed, then E1 and E2 | `make reproduce` regenerates all results |
+| **M4** | Advisor thresholds set from results; packaging; docs; report | Tagged release; report built from data |
+
+---
+
+## 13. Revision log
+
+**Rev 1–4** (summary): honest energy framing; split between measurement and attribution; exact accounting with a signed residual; `ProcessRegistry` with dirfd identity; coverage; typed actions; a no-capabilities binary with root-owned helpers; lock-in introduced as a thesis.
+
+**Rev 5** (three research critiques plus synthesis):
+
+| Change | Source |
+|---|---|
+| Thesis changed from "is CPU-share accurate?" (a known answer) to **"does attribution-based advice choose the right action?"**, measured by **action regret** | All three critiques |
+| H1 displacement under a verified binding PL1, with an uncapped manipulation check | All three; the strongest shared idea |
+| H2 power vs energy-to-completion, with endpoints fixed per workload type and foreground/whole-work never substituted | Critiques 1 & 2 |
+| Equivalence-style support/kill/inconclusive criteria with CIs | Critique 2 |
+| Mixes drawn by a pre-registered random generator; oracle selection and evaluation on separate runs | **Added here.** Prevents rigged mixes and winner's-curse bias |
+| Lock-in demoted from "measures each process's real power" to **a predictor** validated against switchback outcomes; ρ primary, κ descriptive | Critiques 2 & 3 |
+| Post-treatment adjustment (controlling for other processes' utilization) removed | Critique 2 |
+| E0 actuator-validity gate: cpu.max vs SIGSTOP, slot lengths, dose response, placebo codes; threshold relaxed to 20% | Critiques 2 & 3 |
+| `cpu.max` period set to 10 ms (the default 100 ms period aligns with 100 ms slots) | Critique 2 |
+| **H3 survives a lock-in failure** via the switchback pre-phase | **Added here** |
+| Day-1 PL1 controllability check on both `intel-rapl` and `intel-rapl-mmio`, plus thermald handling; no simulated caps | Critique 2, plus the dev machine's MMIO interface |
+| `PowerLimits` collector and regime-aware advisor; the experiments set the advisor's thresholds | Critiques 1 & 3 |
+| `avowatt verify` (switchback A/B) as a user-facing feature | Critique 3 + the earlier "receipts" idea |
+| psys as the key secondary endpoint; battery only for slow confirmation, never for lock-in | Critiques 1 & 2 |
+| Wakeups removed from the lock-in thesis (wrong instrument); kept as roadmap and a heuristic rule | Critique 2 |
+| Atlas-lite cut and replaced by an optional 1–2 machine replication; learned policy moved to roadmap | Critiques 2 & 3 |
+| Microbenchmark ladder repurposed: validity workloads in E0, components in E1/E2, not a headline finding | Critique 3 (at equal CPU share, the ladder can't show mis-ranking) |
+
+**Rejected or corrected from the critiques:**
+- "Tiger Lake hybrid C-states" is wrong: Tiger Lake has no hybrid cores. It doesn't affect the design.
+- "Run the target at half utilization via CPU affinity" doesn't work: affinity restricts where a process runs, not how much. `cpu.max` dose levels cover that.
+- "~4 days" totals for full studies were optimistic. Durations here include repetitions and cooldowns.
+- Citations offered by the critiques are kept as leads in §2 and verified in M0, not cited as fact.
