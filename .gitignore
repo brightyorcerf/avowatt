@@ -1,0 +1,5 @@
+/target
+*.wwr
+*.log
+.env
+.claude/settings.local.json
