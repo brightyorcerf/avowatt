@@ -1,0 +1,15 @@
+# 2026-12-21 00:32:40 original limit 19.0 W, target 10.0 W
+t=  5s   29.62 W  limit=10.0 W
+t= 10s   26.39 W  limit=10.0 W
+t= 15s   23.87 W  limit=10.0 W
+t= 20s    9.37 W  limit=10.0 W
+t= 25s    9.41 W  limit=10.0 W
+t= 30s    9.70 W  limit=10.0 W
+t= 35s    9.82 W  limit=10.0 W
+t= 40s    9.88 W  limit=10.0 W
+t= 45s    9.88 W  limit=10.0 W
+t= 50s    9.93 W  limit=10.0 W
+t= 55s    9.94 W  limit=10.0 W
+t= 60s    9.98 W  limit=10.0 W
+settled=9.93 W  limit held=True  BINDS=True
+limit restored=True

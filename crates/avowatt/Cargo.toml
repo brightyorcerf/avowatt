@@ -1,0 +1,9 @@
+[package]
+name = "avowatt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+avowatt-core = { path = "../avowatt-core" }
