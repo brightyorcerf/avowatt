@@ -2,6 +2,19 @@
 
 Rev 5 is the design to build. It merges Rev 4 with three independent research critiques. The profiler is the mandatory core. The research layer asks whether the profiler's own advice is right. §13 records what changed and what was rejected.
 
+## Implementation status (21 December 2026)
+
+What exists in the code today, against the milestones in §12. Everything else in this document is design.
+
+| Milestone | Built | Not built yet |
+|---|---|---|
+| **M0** | Python E0 pilot and suite (`experiments/m0`): gate passed for heavy targets (100% and 50% CPU), failed for light ones (20%, 5%) in 60 s. PL1 lowered to 10 W binds (settles at 9.93 W). CPU-use sweep with frequency | Literature search: the prior art in §2 is still unverified |
+| **M1a** | Process identity `(pid, start_time)` read through a dirfd; CPU, RSS and I/O collectors; missing values as `None`; USS for advice candidates | PSS, thread schedstat and perf collectors; the `.wwr` recorder; tiered sampling threads |
+| **M1b** | Package energy with wrap and reset handling; PowerLimits on both interfaces and the binding/headroom regime; exact accounting; `cputime-v1`; idle-floor calibration per power source; suspend and stalled intervals excluded; `doctor`; CLI with JSON | Domain-role graph (psys, core, uncore); sampling governor; `cycles-v1` |
+| **M2** | SIGSTOP/SIGCONT actuator through a pidfd, with ownership checks and a watchdog process (SIGKILL restore tested end to end); `avowatt verify` (switchback); `avowatt lockin` and `lockin selftest`; live TUI; advisor with share, predicted saving, verified saving, regime and task kind; restart-loop rule | `cpu.max` actuator (the dev machine doesn't delegate the cgroup `cpu` controller); lock-in first stage and F-test; frequent-wakeup rule; advisor-initiated actions |
+| **M3** | Nothing | Pre-registration, E1, E2 (an estimated 12 to 17 days of runs) |
+| **M4** | `.deb` with man page, binary tarball with SHA-256 sums, CI workflow | Signatures and SBOM, the RAPL `setup-access` helper, the report |
+
 ---
 
 ## 0. Thesis

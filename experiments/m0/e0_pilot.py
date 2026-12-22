@@ -36,7 +36,7 @@ def busy_child(cpu, kind):
     return p
 
 
-def run(seconds, slot_s, apply_action, seed, target_cpu, sampler_cpu, tick_s=0.01):
+def run(seconds, slot_s, apply_action, seed, target_cpu, sampler_cpu, tick_s=0.01, on_slot=None):
     rng = random.Random(seed)
     n_slots = int(seconds / slot_s)
     codes = [rng.randint(0, 1) for _ in range(n_slots)]  # 1 = stopped
@@ -56,6 +56,8 @@ def run(seconds, slot_s, apply_action, seed, target_cpu, sampler_cpu, tick_s=0.0
             e1, t1 = read_uj(), time.monotonic()
             de = (e1 - e0) % wrap
             powers.append(de / 1e6 / (t1 - t0))
+            if on_slot:
+                on_slot(apply_action and c == 1)
     finally:
         try:
             os.kill(child.pid, signal.SIGCONT)
