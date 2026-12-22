@@ -47,6 +47,7 @@ pub enum Refusal {
     NotYours { owner: u32 },
     KernelThread,
     Zombie,
+    Stopped,
     Itself,
     Ancestor,
     Protected(String),
@@ -66,6 +67,10 @@ impl std::fmt::Display for Refusal {
             }
             Refusal::KernelThread => write!(f, "it is a kernel thread"),
             Refusal::Zombie => write!(f, "it has already exited"),
+            Refusal::Stopped => write!(
+                f,
+                "it is already stopped, and measuring would leave it running; resume it first"
+            ),
             Refusal::Itself => write!(f, "that is avowatt itself"),
             Refusal::Ancestor => {
                 write!(
@@ -142,6 +147,9 @@ pub struct Target {
     pub pid: u32,
     pub start_time: u64,
     pub name: String,
+    /// It is the foreground job of a terminal: pausing it makes its shell take the terminal back,
+    /// and resuming it does not give the terminal back.
+    pub foreground_job: bool,
     pidfd: OwnedFd,
 }
 
@@ -184,10 +192,15 @@ impl Target {
         if matches!(stat.state, 'Z' | 'X') {
             return Err(Refusal::Zombie);
         }
+        if owner.is_some() && matches!(stat.state, 'T' | 't') {
+            return Err(Refusal::Stopped);
+        }
         Ok(Target {
             pid,
             start_time: stat.start_time,
             name: stat.comm,
+            // Shells with job control give each job its own group, led by its first process.
+            foreground_job: stat.pgrp == u64::from(pid) && stat.foreground_pgrp == Some(stat.pgrp),
             pidfd,
         })
     }
@@ -684,6 +697,19 @@ mod tests {
         assert!(!Path::new(&leaf).exists());
         busy.kill().unwrap();
         busy.wait().unwrap();
+    }
+
+    #[test]
+    fn refuses_a_process_that_is_already_stopped() {
+        let mut child = sleeper();
+        let me = crate::sys::real_uid();
+        let open = |owner| Target::open(Path::new("/proc"), child.id(), owner);
+        open(Some(me)).unwrap().signal(libc::SIGSTOP).unwrap();
+        assert!(wait_for(child.id(), 'T'));
+        assert!(matches!(open(Some(me)), Err(Refusal::Stopped)));
+        assert!(open(None).is_ok(), "the watchdog must still accept it");
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 
     #[test]

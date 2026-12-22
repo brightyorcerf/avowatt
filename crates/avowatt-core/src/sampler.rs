@@ -11,10 +11,6 @@ use crate::rapl::{self, Domain};
 use crate::store::{self, Effect, Method, PowerSource};
 use crate::sys;
 
-/// Above this a reading is a counter reset (for example after suspend), not real power.
-const MAX_PLAUSIBLE_WATTS: f64 = 2000.0;
-/// More suspended time than this inside one interval makes it a suspend interval.
-const SUSPEND_GAP_S: f64 = 0.5;
 /// An interval longer than this (avowatt was stopped, or the machine stalled) is not used.
 const TOO_LONG_S: f64 = 30.0;
 
@@ -196,10 +192,9 @@ impl Sampler {
         let seconds = self.clock.elapsed().as_secs_f64();
         self.clock = Instant::now();
         let clocks = sys::boot_and_monotonic();
-        let suspended = clocks.0.saturating_sub(self.clocks.0).as_secs_f64()
-            - clocks.1.saturating_sub(self.clocks.1).as_secs_f64();
+        let suspended = sys::suspended_seconds(self.clocks, clocks);
         self.clocks = clocks;
-        let class = if suspended > SUSPEND_GAP_S {
+        let class = if suspended > sys::SUSPEND_GAP_S {
             Interval::Suspended
         } else if seconds > TOO_LONG_S {
             Interval::TooLong
@@ -215,7 +210,7 @@ impl Sampler {
                     .map(|(d, (&a, &b))| d.delta_joules(a, b))
                     .sum::<f64>(),
             )
-            .filter(|j| j / seconds < MAX_PLAUSIBLE_WATTS && class == Interval::Normal),
+            .filter(|j| j / seconds < rapl::MAX_PLAUSIBLE_WATTS && class == Interval::Normal),
             _ => None,
         };
         if let Some(j) = joules {

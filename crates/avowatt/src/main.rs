@@ -20,10 +20,11 @@ usage:
   avowatt advise    [--seconds N] [--finite NAME]...      recommendations
   avowatt doctor                                          what this machine supports
   avowatt verify    --pid PID [--pairs N] [--block S] [--discard S] [--seed N]
-                                                          measure what pausing PID saves
+                    [--out FILE]                          measure what pausing PID saves
   avowatt lockin    --pid PID [--seconds N] [--slot-ms N] [--seed N]
                     (verify and lockin: --throttle PERCENT limits PID to that much of a CPU
-                    with cgroup cpu.max instead of pausing it)
+                    with cgroup cpu.max instead of pausing it; --out FILE saves every
+                    reading as JSON)
   avowatt lockin    selftest                              check the method on a test load
   avowatt calibrate --idle [--seconds N]                  measure the idle power floor
   avowatt record    DIR [--seconds N]                     save samples to a new directory
@@ -32,6 +33,10 @@ usage:
 
 KEY is cpu, mem, io or energy. Energy, verify, lockin and calibrate need read access to the
 RAPL energy counter, which is root-only by default: run them with sudo.";
+
+/// Fewer lock-in slots than this often leave a batch with only paused or only running slots, and
+/// then there is no interval: at 24 slots that happened in 73% of simulated runs.
+const MIN_SLOTS: u64 = 60;
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 enum Command {
@@ -65,6 +70,8 @@ pub struct Options {
     pub seed: Option<u64>,
     /// Limit the target to this percent of one CPU instead of pausing it.
     pub throttle: Option<u32>,
+    /// Where to save every reading of a measurement.
+    pub out: Option<std::path::PathBuf>,
     idle: bool,
     dir: Option<std::path::PathBuf>,
 }
@@ -125,6 +132,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         slot_ms: 250,
         seed: None,
         throttle: None,
+        out: None,
         idle: false,
         dir: None,
     };
@@ -150,8 +158,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                 "--discard",
                 "--seed",
                 "--throttle",
+                "--out",
             ],
-            Command::Lockin => &["--pid", "--seconds", "--slot-ms", "--seed", "--throttle"],
+            Command::Lockin => &[
+                "--pid",
+                "--seconds",
+                "--slot-ms",
+                "--seed",
+                "--throttle",
+                "--out",
+            ],
             Command::Calibrate => &["--idle", "--seconds"],
             Command::Record => &["--seconds"],
             Command::Replay => &["--sort", "--rows", "--json"],
@@ -188,6 +204,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             }
             "--seconds" => o.seconds = number(&flag, v, 1, 3600)?,
             "--rows" => o.rows = number(&flag, v, 0, usize::MAX)?,
+            "--out" => o.out = Some(value.into()),
             "--finite" => o.finite.push(value),
             "--pid" => o.pid = Some(number(&flag, v, 1, u32::MAX)?),
             "--pairs" => o.pairs = number(&flag, v, 2, 100)?,
@@ -202,8 +219,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     match o.command {
         Command::Verify | Command::Lockin if o.pid.is_none() => Err("--pid is required".into()),
         Command::Verify if o.discard >= o.block => Err("--discard must be shorter than --block".into()),
-        Command::Lockin if o.seconds * 1000 / o.slot_ms < 16 => {
-            Err("--seconds is too short for that --slot-ms (need at least 16 slots)".into())
+        Command::Lockin if o.seconds * 1000 / o.slot_ms < MIN_SLOTS => {
+            Err(format!("--seconds is too short for that --slot-ms (need at least {MIN_SLOTS} slots)"))
         }
         Command::Calibrate if !o.idle => Err(
             "calibrate needs --idle, to confirm the machine is idle: close other programs and don't touch it while it measures"
@@ -418,6 +435,7 @@ mod tests {
             "defaults from the design"
         );
         assert_eq!(p("lockin --pid 3").unwrap().seconds, 60);
+        assert!(p("lockin --pid 5 --seconds 15 --slot-ms 250").is_ok());
         assert_eq!(p("lockin --pid 3").unwrap().throttle, None);
         assert_eq!(
             p("verify --pid 3 --throttle 50").unwrap().throttle,
@@ -451,7 +469,8 @@ mod tests {
             "verify --pid 0",
             "verify --pid 5 --block 10 --discard 10",
             "lockin",
-            "lockin --pid 5 --seconds 1 --slot-ms 250",
+            "lockin --pid 5 --seconds 14 --slot-ms 250",
+            "top --out x",
             "calibrate",
             "doctor --json",
             "verify --pid 5 --pairs 1",

@@ -27,6 +27,23 @@ pub fn boot_and_monotonic() -> (Duration, Duration) {
     (clock(libc::CLOCK_BOOTTIME), clock(libc::CLOCK_MONOTONIC))
 }
 
+/// More suspended time than this between two energy readings makes their difference unusable.
+pub const SUSPEND_GAP_S: f64 = 0.5;
+
+/// Seconds the machine was suspended between two `boot_and_monotonic` readings.
+pub fn suspended_seconds(before: (Duration, Duration), after: (Duration, Duration)) -> f64 {
+    after.0.saturating_sub(before.0).as_secs_f64() - after.1.saturating_sub(before.1).as_secs_f64()
+}
+
+/// Keeps Ctrl-Z, and background terminal access, from stopping avowatt. A stopped avowatt would
+/// leave its target paused, and the watchdog can't help because avowatt is still alive.
+pub fn ignore_terminal_stops() {
+    for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+        // SAFETY: changing a signal disposition to SIG_IGN is always sound.
+        unsafe { libc::signal(signal, libc::SIG_IGN) };
+    }
+}
+
 pub fn effective_uid() -> u32 {
     // SAFETY: no arguments, cannot fail.
     unsafe { libc::geteuid() }

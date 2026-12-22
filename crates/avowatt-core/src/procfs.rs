@@ -9,6 +9,9 @@ pub struct Stat {
     pub comm: String,
     pub state: char,
     pub ppid: u32,
+    pub pgrp: u64,
+    /// The process group in the foreground of its terminal. `None` without a terminal.
+    pub foreground_pgrp: Option<u64>,
     pub flags: u64,
     pub cpu_ticks: u64,
     pub start_time: u64,
@@ -25,6 +28,9 @@ pub fn parse_stat(line: &str) -> Option<Stat> {
         comm,
         state: f.first()?.chars().next()?,
         ppid: num(1)? as u32,
+        pgrp: num(2)?,
+        // -1 when there is no terminal, which doesn't parse as unsigned.
+        foreground_pgrp: num(5),
         flags: num(6)?,
         cpu_ticks: num(11)? + num(12)?,
         start_time: num(19)?,

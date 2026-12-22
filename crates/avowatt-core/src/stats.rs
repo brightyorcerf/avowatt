@@ -16,11 +16,6 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in `0..n`. `n` must be positive.
-    pub fn below(&mut self, n: usize) -> usize {
-        (((self.next_u64() >> 32) * n as u64) >> 32) as usize
-    }
-
     pub fn coin(&mut self) -> bool {
         self.next_u64() >> 63 == 1
     }
@@ -255,13 +250,16 @@ mod tests {
     }
 
     #[test]
-    fn rng_is_reproducible_and_in_range() {
+    fn rng_is_reproducible_and_fair() {
         let (mut a, mut b) = (Rng::new(9), Rng::new(9));
-        for _ in 0..1000 {
-            let x = a.below(7);
-            assert_eq!(x, b.below(7));
-            assert!(x < 7);
-        }
+        let heads = (0..1000)
+            .filter(|_| {
+                let x = a.coin();
+                assert_eq!(x, b.coin());
+                x
+            })
+            .count();
+        assert!((450..550).contains(&heads), "{heads}");
     }
 
     fn normal(rng: &mut Rng) -> f64 {

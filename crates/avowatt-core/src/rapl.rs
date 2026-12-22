@@ -2,6 +2,9 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// Above this a reading is a counter reset (for example after suspend), not real power.
+pub const MAX_PLAUSIBLE_WATTS: f64 = 2000.0;
+
 #[derive(Debug)]
 pub struct Domain {
     pub name: String,
@@ -125,8 +128,6 @@ pub struct Zone {
     pub depth: usize,
     /// Whether the zone's power limit is enforced. Says nothing about its energy counter.
     pub enabled: Option<bool>,
-    /// Whether this user can read its energy counter.
-    pub readable: bool,
 }
 
 /// Every `intel-rapl` zone in tree order. The `intel-rapl-mmio` copy of the package is left out,
@@ -156,7 +157,6 @@ pub fn topology(powercap_root: &Path) -> Vec<Zone> {
                     enabled: fs::read_to_string(path.join("enabled"))
                         .ok()
                         .map(|s| s.trim() == "1"),
-                    readable: fs::File::open(path.join("energy_uj")).is_ok(),
                 },
             ))
         })
@@ -211,7 +211,6 @@ mod tests {
         );
         assert_eq!(tree[0].enabled, Some(true));
         assert_eq!(tree[1].enabled, Some(false));
-        assert!(tree[0].readable);
 
         for id in ["0", "1"] {
             fs::write(

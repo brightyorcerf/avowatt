@@ -1,6 +1,7 @@
 //! Recommendations. Each one states its evidence; a rule whose evidence is missing stays silent.
 
 use crate::limits::Regime;
+use crate::sampler::sanitize;
 use crate::store::Effect;
 
 pub const LARGE_MEMORY_BYTES: u64 = 200_000_000;
@@ -73,6 +74,7 @@ fn age(seconds: u64) -> String {
     }
 }
 
+/// The stored action is sanitized because others may be able to write the results file.
 /// Results are stored per program name, not per process, so say so: it may have been an earlier one.
 fn interval(e: &Effect) -> String {
     let x = e.estimate;
@@ -84,8 +86,8 @@ fn interval(e: &Effect) -> String {
         match e.action.as_str() {
             "pause" => "pausing it".to_string(),
             other => other.strip_prefix("limit to ").map_or_else(
-                || other.to_string(),
-                |rest| format!("limiting it to {rest}")
+                || sanitize(other),
+                |rest| format!("limiting it to {}", sanitize(rest))
             ),
         },
         age(crate::store::now().saturating_sub(e.measured_at))

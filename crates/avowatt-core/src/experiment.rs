@@ -1,20 +1,77 @@
 //! Measuring what an action saves: lock-in (fast predictor) and switchback (outcome).
 
+use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use crate::rapl::Domain;
+use crate::limits::{self, Regime};
+use crate::rapl::{self, Domain};
 use crate::stats::{self, Estimate, FirstStage, Rng};
+use crate::sys;
 
-/// Above this a reading is a counter reset, not real power.
-const MAX_PLAUSIBLE_WATTS: f64 = 2000.0;
+/// How often the power limit and temperature are read inside a long block.
+const CONDITIONS_EVERY: Duration = Duration::from_secs(1);
 /// Lock-in result is usable only when the interval half-width is at most this share of the effect.
 pub const LOCKIN_MAX_RATIO: f64 = 0.25;
+
+/// What else held while power was measured. The firmware and thermald move the power limit by
+/// themselves, so it is read throughout a run and not once at the end.
+#[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize)]
+pub struct Conditions {
+    /// Lowest long-term power limit (PL1) seen. `None` if it was unreadable at any point.
+    pub pl1_w: Option<f64>,
+    /// Highest package temperature seen.
+    pub temp_c: Option<f64>,
+}
+
+impl Conditions {
+    fn merge(self, other: Conditions) -> Conditions {
+        let both = |a: Option<f64>, b: Option<f64>, f: fn(f64, f64) -> f64| Some(f(a?, b?));
+        Conditions {
+            pl1_w: both(self.pl1_w, other.pl1_w, f64::min),
+            temp_c: both(self.temp_c, other.temp_c, f64::max),
+        }
+    }
+}
+
+/// One slot (lock-in) or block (switchback), in the order it was measured.
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize)]
+pub struct Reading {
+    pub applied: bool,
+    pub watts: f64,
+    /// The target's own CPU use, in CPUs. Lock-in only.
+    pub target_cpus: Option<f64>,
+    #[serde(flatten)]
+    pub conditions: Conditions,
+}
+
+/// Mean power without the action, the lowest and highest PL1 during the run, and the regime.
+/// The lowest limit decides: if the limit was binding for part of the run, the run counts as
+/// power-limited.
+pub fn run_regime(readings: &[Reading]) -> (Option<f64>, Option<(f64, f64)>, Regime) {
+    let off: Vec<f64> = readings
+        .iter()
+        .filter(|r| !r.applied)
+        .map(|r| r.watts)
+        .collect();
+    let mean = (!off.is_empty()).then(|| off.iter().sum::<f64>() / off.len() as f64);
+    let limits: Option<Vec<f64>> = readings.iter().map(|r| r.conditions.pl1_w).collect();
+    let range = limits.and_then(|v| {
+        let low = v.iter().copied().reduce(f64::min)?;
+        Some((low, v.iter().copied().reduce(f64::max)?))
+    });
+    (mean, range, limits::regime(mean, range.map(|r| r.0)))
+}
 
 /// Cumulative energy in joules.
 pub trait Meter {
     fn joules(&mut self) -> io::Result<f64>;
+
+    fn conditions(&mut self) -> Conditions {
+        Conditions::default()
+    }
 }
 
 /// Something that can be switched on (applied) and off.
@@ -62,11 +119,37 @@ pub struct PackageMeter {
     domains: Vec<Domain>,
     last: Vec<u64>,
     at: Instant,
+    clocks: (Duration, Duration),
     total: f64,
+    powercap: PathBuf,
+    temperature: Option<PathBuf>,
+}
+
+/// The kernel's package temperature sensor, if this machine has one.
+fn package_temperature() -> Option<PathBuf> {
+    fs::read_dir("/sys/class/thermal").ok()?.find_map(|e| {
+        let zone = e.ok()?.path();
+        let kind = fs::read_to_string(zone.join("type")).ok()?;
+        (kind.trim() == "x86_pkg_temp").then(|| zone.join("temp"))
+    })
+}
+
+/// The same validity rule the sampler uses: no suspend, and no impossible power.
+fn check_interval(suspended_s: f64, watts: f64) -> io::Result<()> {
+    let problem = if suspended_s > sys::SUSPEND_GAP_S {
+        "the machine was suspended during the measurement"
+    } else if watts > rapl::MAX_PLAUSIBLE_WATTS {
+        "the energy counter was reset"
+    } else {
+        return Ok(());
+    };
+    Err(io::Error::new(io::ErrorKind::InvalidData, problem))
 }
 
 impl PackageMeter {
-    pub fn new(domains: Vec<Domain>) -> io::Result<PackageMeter> {
+    /// Meters the packages under `powercap`. `NotFound` if it has none.
+    pub fn new(powercap: &Path) -> io::Result<PackageMeter> {
+        let domains = rapl::packages(powercap);
         if domains.is_empty() {
             return Err(io::Error::new(
                 io::ErrorKind::NotFound,
@@ -81,12 +164,27 @@ impl PackageMeter {
             domains,
             last,
             at: Instant::now(),
+            clocks: sys::boot_and_monotonic(),
             total: 0.0,
+            powercap: powercap.to_path_buf(),
+            temperature: package_temperature(),
         })
     }
 }
 
 impl Meter for PackageMeter {
+    fn conditions(&mut self) -> Conditions {
+        let millidegrees = |p: &PathBuf| fs::read_to_string(p).ok()?.trim().parse::<f64>().ok();
+        Conditions {
+            pl1_w: limits::effective_pl1(&limits::read(&self.powercap)),
+            temp_c: self
+                .temperature
+                .as_ref()
+                .and_then(millidegrees)
+                .map(|t| t / 1000.0),
+        }
+    }
+
     fn joules(&mut self) -> io::Result<f64> {
         let now: Vec<u64> = self
             .domains
@@ -100,12 +198,9 @@ impl Meter for PackageMeter {
             .map(|(d, (&a, &b))| d.delta_joules(a, b))
             .sum();
         let seconds = self.at.elapsed().as_secs_f64().max(1e-3);
-        if delta / seconds > MAX_PLAUSIBLE_WATTS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "energy counter reset (suspend?)",
-            ));
-        }
+        let clocks = sys::boot_and_monotonic();
+        check_interval(sys::suspended_seconds(self.clocks, clocks), delta / seconds)?;
+        self.clocks = clocks;
         self.last = now;
         self.at = Instant::now();
         self.total += delta;
@@ -113,11 +208,21 @@ impl Meter for PackageMeter {
     }
 }
 
-fn mean_power(meter: &mut dyn Meter, length: Duration) -> io::Result<f64> {
+fn mean_power(meter: &mut dyn Meter, length: Duration) -> io::Result<(f64, Conditions)> {
+    let mut conditions = meter.conditions();
     let (j0, t0) = (meter.joules()?, Instant::now());
-    sleep(length);
+    loop {
+        let left = length.saturating_sub(t0.elapsed());
+        if left <= CONDITIONS_EVERY {
+            sleep(left);
+            break;
+        }
+        sleep(CONDITIONS_EVERY);
+        conditions = conditions.merge(meter.conditions());
+    }
     let (j1, t1) = (meter.joules()?, Instant::now());
-    Ok((j1 - j0) / (t1 - t0).as_secs_f64())
+    let watts = (j1 - j0) / (t1 - t0).as_secs_f64();
+    Ok((watts, conditions.merge(meter.conditions())))
 }
 
 /// Runs `body` and switches the action off afterwards, also on error.
@@ -134,9 +239,7 @@ fn guarded<T>(
 
 #[derive(Debug, Clone)]
 pub struct LockIn {
-    pub codes: Vec<bool>,
-    pub powers: Vec<f64>,
-    pub slot: Duration,
+    pub readings: Vec<Reading>,
     pub estimate: Option<Estimate>,
     /// How much the action changed the target's own CPU use. `None` if the target's CPU time
     /// can't be read (and for a placebo, which has no target).
@@ -171,29 +274,34 @@ pub fn lockin(
     progress: &mut dyn FnMut(&[bool], &[f64]),
 ) -> io::Result<LockIn> {
     let codes = stats::prbs(slots, seed);
-    let (powers, cpu) = guarded(action, |action| {
+    let (powers, readings) = guarded(action, |action| {
         action.set(false)?;
         sleep(settle);
         let mut powers = Vec::with_capacity(slots);
-        let mut cpu = Vec::with_capacity(slots);
+        let mut readings = Vec::with_capacity(slots);
         for (i, &code) in codes.iter().enumerate() {
             action.set(code)?;
             let before = action.cpu_seconds();
-            powers.push(mean_power(meter, slot)?);
-            let used = before
+            let (watts, conditions) = mean_power(meter, slot)?;
+            let target_cpus = before
                 .zip(action.cpu_seconds())
                 .map(|(a, b)| (b - a) / slot.as_secs_f64());
-            cpu.push(used);
+            powers.push(watts);
+            readings.push(Reading {
+                applied: code,
+                watts,
+                target_cpus,
+                conditions,
+            });
             progress(&codes[..=i], &powers);
         }
-        Ok((powers, cpu.into_iter().collect::<Option<Vec<f64>>>()))
+        Ok((powers, readings))
     })?;
     let estimate = stats::lockin_estimate(&codes, &powers);
+    let cpu: Option<Vec<f64>> = readings.iter().map(|r: &Reading| r.target_cpus).collect();
     let first_stage = cpu.and_then(|c| stats::first_stage(&codes, &c));
     Ok(LockIn {
-        codes,
-        powers,
-        slot,
+        readings,
         estimate,
         first_stage,
     })
@@ -206,6 +314,8 @@ pub type Pair = (f64, f64);
 pub struct Switchback {
     /// Mean power without and with the action, one entry per pair of blocks.
     pub pairs: Vec<(f64, f64)>,
+    /// Every block, in the order it was measured.
+    pub readings: Vec<Reading>,
     pub estimate: Option<Estimate>,
 }
 
@@ -222,7 +332,8 @@ pub fn switchback(
 ) -> io::Result<Switchback> {
     assert!(discard < block, "discard must be shorter than the block");
     let mut rng = Rng::new(seed);
-    let results = guarded(action, |action| {
+    let (results, readings) = guarded(action, |action| {
+        let mut readings = Vec::with_capacity(pairs * 2);
         let mut results = Vec::with_capacity(pairs);
         for _ in 0..pairs {
             let mut powers = [0.0; 2];
@@ -234,17 +345,25 @@ pub fn switchback(
             for applied in order {
                 action.set(applied)?;
                 sleep(discard);
-                powers[applied as usize] = mean_power(meter, block - discard)?;
+                let (watts, conditions) = mean_power(meter, block - discard)?;
+                powers[applied as usize] = watts;
+                readings.push(Reading {
+                    applied,
+                    watts,
+                    target_cpus: None,
+                    conditions,
+                });
             }
             results.push((powers[0], powers[1]));
             progress(&results, pairs);
         }
-        Ok(results)
+        Ok((results, readings))
     })?;
     let diffs: Vec<f64> = results.iter().map(|(off, on)| off - on).collect();
     let estimate = stats::paired_estimate(&diffs);
     Ok(Switchback {
         pairs: results,
+        readings,
         estimate,
     })
 }
@@ -272,7 +391,7 @@ pub fn calibrate(
 ) -> io::Result<Calibration> {
     let mut watts = Vec::with_capacity(seconds);
     for _ in 0..seconds {
-        watts.push(mean_power(meter, Duration::from_secs(1))?);
+        watts.push(mean_power(meter, Duration::from_secs(1))?.0);
         progress(&watts, seconds);
     }
     Ok(calibration_from(watts))
@@ -460,6 +579,50 @@ mod tests {
             "{e:?}"
         );
         assert!(!world.0.lock().unwrap().applied);
+    }
+
+    #[test]
+    fn a_limit_that_binds_for_part_of_the_run_makes_the_run_power_limited() {
+        let block = |applied, watts, pl1_w| Reading {
+            applied,
+            watts,
+            target_cpus: None,
+            conditions: Conditions {
+                pl1_w,
+                temp_c: None,
+            },
+        };
+        // thermald lowered the limit in the middle and put it back before the end.
+        let run = [
+            block(false, 14.8, Some(28.0)),
+            block(true, 3.0, Some(15.0)),
+            block(false, 14.9, Some(28.0)),
+        ];
+        let (mean, range, regime) = run_regime(&run);
+        assert!((mean.unwrap() - 14.85).abs() < 1e-9);
+        assert_eq!((range, regime), (Some((15.0, 28.0)), Regime::Binding));
+        assert_eq!(run_regime(&run[..1]).2, Regime::Headroom);
+        let unreadable = [run[0], block(false, 14.8, None)];
+        assert_eq!(run_regime(&unreadable).2, Regime::Unknown);
+    }
+
+    #[test]
+    fn conditions_keep_the_worst_seen() {
+        let c = |pl1, t| Conditions {
+            pl1_w: Some(pl1),
+            temp_c: Some(t),
+        };
+        assert_eq!(c(28.0, 60.0).merge(c(15.0, 90.0)), c(15.0, 90.0));
+        assert_eq!(c(28.0, 60.0).merge(Conditions::default()).pl1_w, None);
+    }
+
+    #[test]
+    fn suspend_and_counter_resets_stop_a_measurement() {
+        assert!(check_interval(0.0, 15.0).is_ok());
+        // A reset during suspend can look like plausible power, so watts alone can't catch it.
+        let e = check_interval(30.0, 600.0).unwrap_err();
+        assert!(e.to_string().contains("suspended"), "{e}");
+        assert!(check_interval(0.0, 5000.0).is_err());
     }
 
     struct Failing(u32);
