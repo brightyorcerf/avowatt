@@ -1,10 +1,11 @@
-//! Pausing a process (SIGSTOP/SIGCONT) safely.
+//! Acting on a process safely: pausing it (SIGSTOP/SIGCONT), or limiting its CPU with the
+//! cgroup v2 `cpu.max` controller.
 //!
 //! - The target is pinned with a pidfd, so a signal can never reach a process that later
 //!   reuses the same PID.
 //! - Only the invoking user's own processes are accepted, never avowatt itself or its
 //!   ancestors (pausing your own shell or terminal would freeze the session).
-//! - A separate watchdog process resumes the target if avowatt dies, even from SIGKILL.
+//! - A separate watchdog process undoes the action if avowatt dies, even from SIGKILL.
 
 use std::fs::{self, File};
 use std::io::{self, Read};
@@ -191,6 +192,13 @@ impl Target {
         })
     }
 
+    /// CPU time the target has used so far, in seconds. `None` once it is gone.
+    pub fn cpu_seconds(&self) -> Option<f64> {
+        let s = procfs::sample_process(Path::new("/proc"), self.pid)?;
+        (s.start_time == self.start_time)
+            .then(|| s.cpu_ticks as f64 / crate::sys::clock_ticks_per_second())
+    }
+
     pub fn signal(&self, signal: i32) -> io::Result<()> {
         // SAFETY: plain syscall; the pidfd stays open for the duration of the call.
         let r = unsafe {
@@ -268,9 +276,7 @@ impl Pause {
 
     /// CPU time the target has used so far, in seconds. `None` once it is gone.
     pub fn cpu_seconds(&self) -> Option<f64> {
-        let s = procfs::sample_process(Path::new("/proc"), self.target.pid)?;
-        (s.start_time == self.target.start_time)
-            .then(|| s.cpu_ticks as f64 / crate::sys::clock_ticks_per_second())
+        self.target.cpu_seconds()
     }
 
     pub fn set(&mut self, paused: bool) -> io::Result<()> {
@@ -287,6 +293,170 @@ impl Drop for Pause {
             let _ = w.wait();
         }
     }
+}
+
+/// The `cpu.max` period: 10 ms, so every lock-in slot spans many periods. The kernel default
+/// of 100 ms would line up with 100 ms slots and create artifacts.
+pub const THROTTLE_PERIOD_US: u64 = 10_000;
+
+/// The cgroup v2 path of a process, from the `0::` line of `/proc/<pid>/cgroup`.
+pub fn parse_cgroup(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix("0::"))
+}
+
+/// How to start the throttle watchdog. It receives the throttle's cgroup and the target's
+/// original cgroup as its last two arguments, and must run `restore_cgroup` on them when its
+/// stdin closes.
+pub type CgroupWatchdog = Box<dyn Fn(&Path, &Path) -> Command + Send>;
+
+/// The watchdog used by the avowatt binary: `<avowatt> __unthrottle LEAF ORIGINAL`.
+pub fn self_cgroup_watchdog() -> CgroupWatchdog {
+    Box::new(|leaf, original| {
+        let mut c = Command::new("/proc/self/exe");
+        c.arg("__unthrottle").arg(leaf).arg(original);
+        c
+    })
+}
+
+/// Lifts the limit, moves every process in `leaf` back to `original` (or, if that cgroup is
+/// gone, to its nearest ancestor that accepts it), and removes `leaf`. Idempotent: the
+/// watchdog and `Drop` may both run it.
+pub fn restore_cgroup(leaf: &Path, original: &Path) -> io::Result<()> {
+    // Even if a move below fails, the process must not stay limited.
+    let lifted = fs::write(leaf.join("cpu.max"), "max");
+    let procs = match fs::read_to_string(leaf.join("cgroup.procs")) {
+        Ok(p) => p,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    // `leaf` is `<root>/avowatt/<name>`. Never the root cgroup itself: a process there escapes
+    // its session's accounting, so a still-limit-free leaf is the better place to leave it.
+    let root = leaf
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| io::Error::other("throttle cgroup has no root"))?;
+    for pid in procs.split_whitespace() {
+        let moved = original
+            .ancestors()
+            .take_while(|d| *d != root && d.starts_with(root))
+            .any(|d| fs::write(d.join("cgroup.procs"), pid).is_ok());
+        if !moved {
+            lifted?;
+            return Err(io::Error::other(format!(
+                "could not move pid {pid} back out of {} (its limit is lifted)",
+                leaf.display()
+            )));
+        }
+    }
+    lifted?;
+    fs::remove_dir(leaf)
+}
+
+/// Limits one target's CPU use with `cpu.max`, in a cgroup of its own under
+/// `<cgroup root>/avowatt`. Needs root: moving a process between cgroups needs write access
+/// to their common ancestor. Dropping it lifts the limit and moves the target back.
+pub struct Throttle {
+    target: Target,
+    leaf: PathBuf,
+    original: PathBuf,
+    quota_us: u64,
+    watchdog: Option<Child>,
+}
+
+impl Throttle {
+    /// `percent` is the limit in percent of one CPU, from 1 to 100.
+    pub fn new(
+        target: Target,
+        cgroup_root: &Path,
+        percent: u32,
+        watchdog: &CgroupWatchdog,
+    ) -> io::Result<Throttle> {
+        use std::os::unix::process::CommandExt;
+        let percent = u64::from(percent.clamp(1, 100));
+        let text = fs::read_to_string(format!("/proc/{}/cgroup", target.pid))?;
+        let relative = parse_cgroup(&text)
+            .ok_or_else(|| io::Error::other("the process is not in a cgroup v2 hierarchy"))?;
+        let original = cgroup_root.join(relative.trim_start_matches('/'));
+        let controllers = fs::read_to_string(cgroup_root.join("cgroup.controllers"))?;
+        if !controllers.split_whitespace().any(|c| c == "cpu") {
+            return Err(io::Error::other(
+                "the cgroup cpu controller is not available",
+            ));
+        }
+        let parent = cgroup_root.join("avowatt");
+        let made = |dir: &Path| match fs::create_dir(dir) {
+            Err(e) if e.kind() != io::ErrorKind::AlreadyExists => Err(e),
+            _ => Ok(()),
+        };
+        fs::write(cgroup_root.join("cgroup.subtree_control"), "+cpu")?;
+        made(&parent)?;
+        fs::write(parent.join("cgroup.subtree_control"), "+cpu")?;
+        let leaf = parent.join(format!("{}-{}", target.pid, target.start_time));
+        made(&leaf)?;
+        fs::write(leaf.join("cpu.max"), format!("max {THROTTLE_PERIOD_US}"))?;
+        // The watchdog starts before the move, so there is no moment when a moved target has
+        // nobody to move it back.
+        let mut command = watchdog(&leaf, &original);
+        command
+            .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null());
+        let watchdog = command.spawn()?;
+        let throttle = Throttle {
+            target,
+            leaf,
+            original,
+            quota_us: THROTTLE_PERIOD_US * percent / 100,
+            watchdog: Some(watchdog),
+        };
+        // The pidfd proves the target is still alive, so its PID can't have been reused. (The
+        // write names a PID, not the pidfd: a reuse in the microseconds between the two would
+        // need the target to exit and the PID counter to wrap in that time.)
+        throttle.target.signal(0)?;
+        fs::write(
+            throttle.leaf.join("cgroup.procs"),
+            throttle.target.pid.to_string(),
+        )?;
+        throttle.target.signal(0)?;
+        Ok(throttle)
+    }
+
+    pub fn cpu_seconds(&self) -> Option<f64> {
+        self.target.cpu_seconds()
+    }
+
+    pub fn set(&mut self, limited: bool) -> io::Result<()> {
+        let value = if limited {
+            format!("{} {THROTTLE_PERIOD_US}", self.quota_us)
+        } else {
+            format!("max {THROTTLE_PERIOD_US}")
+        };
+        fs::write(self.leaf.join("cpu.max"), value)
+    }
+}
+
+impl Drop for Throttle {
+    fn drop(&mut self) {
+        let _ = restore_cgroup(&self.leaf, &self.original);
+        if let Some(mut w) = self.watchdog.take() {
+            drop(w.stdin.take());
+            let _ = w.wait();
+        }
+    }
+}
+
+/// Body of `avowatt __unthrottle`: wait for the parent to go away, then restore.
+pub fn cgroup_watchdog_main(leaf: &Path, original: &Path) -> io::Result<()> {
+    // SAFETY: changing signal dispositions to SIG_IGN is always sound.
+    unsafe {
+        libc::signal(libc::SIGINT, libc::SIG_IGN);
+        libc::signal(libc::SIGHUP, libc::SIG_IGN);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+    let mut sink = [0u8; 64];
+    let mut stdin = io::stdin().lock();
+    while matches!(stdin.read(&mut sink), Ok(n) if n > 0) {}
+    restore_cgroup(leaf, original)
 }
 
 #[cfg(test)]
@@ -421,6 +591,99 @@ mod tests {
             kthreadd,
             Err(Refusal::KernelThread) | Err(Refusal::NotYours { .. }) | Err(Refusal::Gone)
         ));
+    }
+
+    #[test]
+    fn reads_the_v2_line_of_proc_cgroup() {
+        assert_eq!(
+            parse_cgroup("1:name=systemd:/x\n0::/user.slice/a.scope\n"),
+            Some("/user.slice/a.scope")
+        );
+        assert_eq!(parse_cgroup("1:cpu:/x\n"), None);
+    }
+
+    #[test]
+    fn restore_lifts_the_limit_and_moves_the_process_back() {
+        let root = std::env::temp_dir().join(format!("avowatt-cg-{}", std::process::id()));
+        let leaf = root.join("avowatt/7-70");
+        let original = root.join("user.slice/a.scope");
+        fs::create_dir_all(&leaf).unwrap();
+        fs::create_dir_all(&original).unwrap();
+        fs::write(leaf.join("cpu.max"), "5000 10000").unwrap();
+        fs::write(leaf.join("cgroup.procs"), "7\n").unwrap();
+        // A real cgroup directory can be removed with its files in it; this fake one can't.
+        assert!(restore_cgroup(&leaf, &original).is_err());
+        assert_eq!(fs::read_to_string(leaf.join("cpu.max")).unwrap(), "max");
+        assert_eq!(
+            fs::read_to_string(original.join("cgroup.procs")).unwrap(),
+            "7"
+        );
+
+        // The original cgroup is gone: fall back to its nearest ancestor, never the root.
+        fs::remove_dir_all(&original).unwrap();
+        fs::remove_file(root.join("user.slice/cgroup.procs")).ok();
+        assert!(restore_cgroup(&leaf, &original).is_err());
+        assert_eq!(
+            fs::read_to_string(root.join("user.slice/cgroup.procs")).unwrap(),
+            "7"
+        );
+        fs::remove_dir_all(root.join("user.slice")).unwrap();
+        let stuck = restore_cgroup(&leaf, &original).unwrap_err().to_string();
+        assert!(stuck.contains("could not move pid 7"), "{stuck}");
+        assert!(!root.join("cgroup.procs").exists(), "never the root cgroup");
+
+        // Already restored (the watchdog and Drop both run it): nothing to do.
+        fs::remove_dir_all(&leaf).unwrap();
+        assert!(restore_cgroup(&leaf, &original).is_ok());
+        fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Runs only as root, on a real cgroup v2 mount with the cpu controller:
+    /// `sudo target/debug/deps/avowatt_core-* throttle_limits`.
+    #[test]
+    fn throttle_limits_a_busy_loop_and_puts_it_back() {
+        if crate::sys::effective_uid() != 0 {
+            eprintln!("skipped: needs root");
+            return;
+        }
+        let mut busy = Command::new("sh")
+            .args(["-c", "while :; do :; done"])
+            .spawn()
+            .unwrap();
+        let pid = busy.id();
+        let cgroup = || fs::read_to_string(format!("/proc/{pid}/cgroup")).unwrap();
+        let before = cgroup();
+        // Drop restores; this watchdog only has to exist and wait.
+        let watchdog: CgroupWatchdog = Box::new(|leaf: &Path, original: &Path| {
+            let mut c = Command::new("sh");
+            c.args(["-c", "trap '' INT HUP TERM; cat >/dev/null", "sh"])
+                .arg(leaf)
+                .arg(original);
+            c
+        });
+        let target = Target::open(Path::new("/proc"), pid, Some(0)).unwrap();
+        let mut t = Throttle::new(target, Path::new("/sys/fs/cgroup"), 20, &watchdog).unwrap();
+        assert!(cgroup().contains("/avowatt/"), "{}", cgroup());
+        let used = |t: &Throttle| {
+            let a = t.cpu_seconds().unwrap();
+            std::thread::sleep(Duration::from_secs(1));
+            t.cpu_seconds().unwrap() - a
+        };
+        let free = used(&t);
+        t.set(true).unwrap();
+        let limited = used(&t);
+        t.set(false).unwrap();
+        assert!(free > 0.8, "unlimited loop used {free:.2} CPU");
+        assert!(
+            (0.1..0.3).contains(&limited),
+            "limited to 20% but used {limited:.2}"
+        );
+        let leaf = format!("/sys/fs/cgroup/avowatt/{pid}-{}", t.target.start_time);
+        drop(t);
+        assert_eq!(cgroup(), before);
+        assert!(!Path::new(&leaf).exists());
+        busy.kill().unwrap();
+        busy.wait().unwrap();
     }
 
     #[test]

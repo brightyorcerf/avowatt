@@ -82,9 +82,11 @@ This is one machine, one kind of test program, and one run per setting, so treat
 | `avowatt advise` | Suggestions, each with the evidence behind it |
 | `avowatt verify --pid N` | What pausing process N really saves, with a confidence interval |
 | `avowatt lockin --pid N` | A faster estimate of the same thing, plus a check that pausing really changed what the process was doing |
+| `... --throttle 50` | Add to either of the two above to measure limiting the process to half a CPU instead of pausing it |
 | `avowatt lockin selftest` | A two-minute check that the method works on your machine |
 | `avowatt calibrate --idle` | Measures your machine's idle power, so per-process numbers mean something |
 | `avowatt doctor` | What your machine and your user can measure |
+| `avowatt record DIR` / `avowatt replay DIR` | Save a run to a folder, and get the `top` table back from it later |
 
 A few rules avowatt follows everywhere:
 
@@ -98,14 +100,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.3.0_amd64.deb
+sudo apt install ./avowatt_0.4.0_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.3.0_amd64.deb
+sudo apt install ./target/avowatt_0.4.0_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
@@ -148,6 +150,8 @@ make test      # unit and end-to-end tests
 make lint      # rustfmt and clippy
 make release   # .deb, tarball, a software bill of materials, and SHA256SUMS in target/dist
 ```
+
+Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.0_amd64.deb --repo brightyorcerf/avowatt`.
 
 The full write-up, with the method, the results and what I did not manage to test, is in [docs/report.md](docs/report.md).
 

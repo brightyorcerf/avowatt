@@ -403,3 +403,66 @@ fn lockin_reports_a_weak_first_stage_and_saves_nothing_imprecise() {
     target.wait().unwrap();
     let _ = fs::remove_dir_all(dir);
 }
+
+#[test]
+fn throttle_explains_that_it_needs_root() {
+    if unsafe_is_root() {
+        return;
+    }
+    let mut target = sleeper();
+    let o = avowatt()
+        .args([
+            "lockin",
+            "--pid",
+            &target.id().to_string(),
+            "--throttle",
+            "50",
+        ])
+        .env("AVOWATT_POWERCAP", fake_powercap())
+        .output()
+        .unwrap();
+    target.kill().unwrap();
+    target.wait().unwrap();
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert!(!o.status.success());
+    assert!(err.contains("needs root"), "{err}");
+}
+
+#[test]
+fn record_then_replay_gives_the_top_table_back() {
+    let dir = temp("recording");
+    let _ = std::fs::remove_dir_all(&dir);
+    let rec = avowatt()
+        .args(["record", dir.to_str().unwrap(), "--seconds", "2"])
+        .env("AVOWATT_POWERCAP", fake_powercap())
+        .output()
+        .unwrap();
+    assert!(
+        rec.status.success(),
+        "{}",
+        String::from_utf8_lossy(&rec.stderr)
+    );
+    let lines = std::fs::read_to_string(dir.join("ticks.jsonl")).unwrap();
+    assert_eq!(lines.lines().count(), 2);
+
+    let again = avowatt()
+        .args(["record", dir.to_str().unwrap(), "--seconds", "1"])
+        .output()
+        .unwrap();
+    assert!(!again.status.success(), "must not overwrite a recording");
+
+    let o = run(&["replay", dir.to_str().unwrap(), "--json", "--rows", "1000"]);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    let doc: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(doc["energy"]["source"], "rapl-package");
+    let me = std::process::id();
+    assert!(
+        doc["processes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["pid"] == me),
+        "the test process was running during the recording"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
