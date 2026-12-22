@@ -1,6 +1,7 @@
 mod doctor;
 mod live;
 mod measure;
+mod show;
 mod text;
 
 use std::path::Path;
@@ -14,7 +15,7 @@ const USAGE: &str = "\
 avowatt: find which processes use the most CPU, memory, disk and energy
 
 usage:
-  avowatt [live]    [--sort KEY]                          live view (default)
+  avowatt [live]    [--sort KEY] [--seconds N]            live view (default), q quits
   avowatt top       [--sort KEY] [--seconds N] [--rows N] [--json]
   avowatt advise    [--seconds N] [--finite NAME]...      recommendations
   avowatt doctor                                          what this machine supports
@@ -100,6 +101,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             Command::Advise => 15,
             Command::Lockin => 60,
             Command::Calibrate => 60,
+            Command::Live => 0,
             _ => 5,
         },
         rows: 15,
@@ -119,7 +121,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
     while let Some(flag) = args.next() {
         let allowed: &[&str] = match o.command {
-            Command::Live => &["--sort"],
+            Command::Live => &["--sort", "--seconds"],
             Command::Top => &["--sort", "--seconds", "--rows", "--json"],
             Command::Advise => &["--seconds", "--finite"],
             Command::Verify => &["--pid", "--pairs", "--block", "--discard", "--seed"],
@@ -230,7 +232,12 @@ fn main() -> ExitCode {
         Command::Calibrate => measure::calibrate(o.seconds as usize),
         Command::Live => {
             let sampler = Sampler::new(Path::new("/proc"), &powercap());
-            live::run(sampler, o.sort).map_err(|e| e.to_string())
+            live::run(
+                sampler,
+                o.sort,
+                (o.seconds > 0).then(|| Duration::from_secs(o.seconds)),
+            )
+            .map_err(|e| e.to_string())
         }
         Command::Top | Command::Advise => {
             snapshot(&o);

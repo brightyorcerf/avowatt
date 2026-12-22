@@ -64,11 +64,11 @@ fn age(seconds: u64) -> String {
     }
 }
 
-/// Results are stored per program name, so say that the number comes from an earlier process.
+/// Results are stored per program name, not per process, so say so: it may have been an earlier one.
 fn interval(e: &Effect) -> String {
     let x = e.estimate;
     format!(
-        "{:.2} W (95% interval {:.2} to {:.2}), measured {} on an earlier process with this name",
+        "{:.2} W (95% interval {:.2} to {:.2}), measured {} on a process with this name",
         x.saving_w,
         x.lo_w,
         x.hi_w,
@@ -274,10 +274,7 @@ mod tests {
             verified: Some(&v),
             ..Default::default()
         });
-        assert!(
-            a[0].evidence
-                .contains("on an earlier process with this name")
-        );
+        assert!(a[0].evidence.contains("on a process with this name"));
     }
 
     #[test]

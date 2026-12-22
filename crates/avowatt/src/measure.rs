@@ -1,6 +1,6 @@
 //! `verify`, `lockin`, `lockin selftest` and `calibrate`: the commands that measure.
 
-use std::io::{self, IsTerminal, Write};
+use std::io;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -15,6 +15,7 @@ use avowatt_core::store::{self, Effect, Method, PowerSource};
 use avowatt_core::sys;
 
 use crate::Options;
+use crate::show::{self, Board};
 
 const SETTLE: Duration = Duration::from_secs(2);
 /// Stricter than the advisor's 25%: the E0 gate from the design.
@@ -33,18 +34,16 @@ fn meter() -> Result<PackageMeter, String> {
     })
 }
 
-/// Counts up in place on a terminal; in a log, prints a line every 10%.
-fn progress(label: &'static str) -> impl FnMut(usize, usize) {
-    let terminal = io::stderr().is_terminal();
-    move |done, total| {
-        if terminal {
-            eprint!("\r{label}: {done}/{total}");
-            if done == total {
-                eprintln!();
-            }
-            let _ = io::stderr().flush();
-        } else if done == total || done * 10 / total != (done - 1) * 10 / total {
-            eprintln!("{label}: {done}/{total}");
+/// Draws the lock-in picture as slots arrive, or logs progress when not on a terminal.
+fn lockin_view(name: &str, total: usize, slot_ms: u64, seed: u64) -> impl FnMut(&[bool], &[f64]) {
+    let mut board = Board::new();
+    let name = name.to_string();
+    move |codes, powers| {
+        if board.live() {
+            let lines = show::lockin_frame(&board, &name, codes, powers, total, slot_ms, seed);
+            board.draw(&lines);
+        } else {
+            show::log(&name, powers.len(), total);
         }
     }
 }
@@ -112,14 +111,25 @@ pub fn verify(o: &Options) -> Result<(), String> {
     );
     let mut pause = Pause::new(target, &actuator::self_watchdog())
         .map_err(|e| format!("can't start the watchdog: {e}"))?;
+    let seed = seed(o);
+    let mut board = Board::new();
+    let mut view = |pairs: &[(f64, f64)], total: usize| {
+        if board.live() {
+            let lines = show::verify_frame(&board, pairs, total, o.block, seed);
+            board.draw(&lines);
+        } else {
+            show::log("pairs", pairs.len(), total);
+        }
+    };
+    view(&[], o.pairs);
     let result = experiment::switchback(
         &mut meter,
         &mut pause,
         o.pairs,
         Duration::from_secs(o.block),
         Duration::from_secs(o.discard),
-        seed(o),
-        &mut progress("pairs"),
+        seed,
+        &mut view,
     );
     drop(pause);
     let r =
@@ -166,14 +176,15 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     );
     let mut pause = Pause::new(target, &actuator::self_watchdog())
         .map_err(|e| format!("can't start the watchdog: {e}"))?;
+    let seed = seed(o);
     let result = experiment::lockin(
         &mut meter,
         &mut pause,
         slots,
         Duration::from_millis(o.slot_ms),
         SETTLE,
-        seed(o),
-        &mut progress("slots"),
+        seed,
+        &mut lockin_view(&name, slots, o.slot_ms, seed),
     );
     drop(pause);
     let r =
@@ -253,7 +264,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut progress("real"),
+        &mut lockin_view("real", 240, 250, 42),
     )
     .map_err(|e| e.to_string())?;
     drop(pause);
@@ -264,7 +275,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut progress("placebo"),
+        &mut lockin_view("placebo", 240, 250, 42),
     )
     .map_err(|e| e.to_string())?;
     drop(spinner);
@@ -291,8 +302,16 @@ pub fn calibrate(seconds: usize) -> Result<(), String> {
     let mut meter = meter()?;
     let source = PowerSource::detect(Path::new("/sys/class/power_supply"));
     eprintln!("Measuring idle power for {seconds}s. Leave the machine alone.");
-    let c = experiment::calibrate(&mut meter, seconds, &mut progress("seconds"))
-        .map_err(|e| e.to_string())?;
+    let mut board = Board::new();
+    let mut view = |watts: &[f64], total: usize| {
+        if board.live() {
+            let lines = show::calibrate_frame(&board, watts, total);
+            board.draw(&lines);
+        } else {
+            show::log("seconds", watts.len(), total);
+        }
+    };
+    let c = experiment::calibrate(&mut meter, seconds, &mut view).map_err(|e| e.to_string())?;
     println!(
         "Idle package power {:.2} W, varying by {:.1}% (accepted below {:.0}%).",
         c.mean_w,

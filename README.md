@@ -8,6 +8,14 @@ Change in CPU package power: saving +13.21 W (95% interval +12.98 to +13.43 W, n
 Pausing it lowered package power.
 ```
 
+## See it
+
+![A busy job's cost drawn live as a square wave in package power, then measured with a 95% interval that narrows until it clears zero](docs/demo.gif)
+
+That's `demo/demo.sh`, recorded on my laptop. A fake render job burns one core while the script pauses and resumes it every 8 seconds, so its cost shows up as a square wave against the chip's power limit. Then `avowatt verify` measures the saving properly. Each dot is one pair of blocks, and the bracket is the 95% interval. You can watch it shrink until it no longer touches zero, and that's the moment the saving stops being a guess. Finally the advisor quotes that number back as its evidence.
+
+The colour of the trace is doing work too. It goes from teal to amber to red as power approaches the limit (PL1), because near the limit the rules change: pausing a job that has to finish anyway just makes it take longer.
+
 ## The question that started this
 
 Open any energy tool and it tells you something like "Firefox used 31% of your energy." Here's a fun thing to sit with: no hardware in your laptop measures energy per process. Not one sensor. The CPU only knows how much energy the whole chip used. Every per-process number you have ever seen is a share someone calculated, usually by splitting the total in proportion to CPU time.
@@ -90,19 +98,27 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.1.0_amd64.deb
+sudo apt install ./avowatt_0.2.0_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.1.0_amd64.deb
+sudo apt install ./target/avowatt_0.2.0_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
 
 ## Try it
+
+The quickest tour is the demo. It asks for sudo once, cleans up after itself, and keeps its results in a temporary directory:
+
+```
+cargo build --release && demo/demo.sh
+```
+
+Or one command at a time:
 
 ```
 avowatt                          # live view (use sudo to see energy)

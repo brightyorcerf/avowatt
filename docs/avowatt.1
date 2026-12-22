@@ -1,9 +1,9 @@
-.TH AVOWATT 1 "December 2026" "avowatt 0.1.0" "User Commands"
+.TH AVOWATT 1 "December 2026" "avowatt 0.2.0" "User Commands"
 .SH NAME
 avowatt \- find which processes use the most CPU, memory, disk and energy, and test what stopping them saves
 .SH SYNOPSIS
 .B avowatt
-[\fBlive\fR] [\fB\-\-sort\fR \fIKEY\fR]
+[\fBlive\fR] [\fB\-\-sort\fR \fIKEY\fR] [\fB\-\-seconds\fR \fIN\fR]
 .br
 .B avowatt top
 [\fB\-\-sort\fR \fIKEY\fR] [\fB\-\-seconds\fR \fIN\fR] [\fB\-\-rows\fR \fIN\fR] [\fB\-\-json\fR]
@@ -37,7 +37,9 @@ interrupts, unattributed CPU time and a signed residual, add up to the measured 
 .SH COMMANDS
 .TP
 .B live
-Interactive view, updated every second. This is the default.
+Interactive view, updated every second. This is the default. With energy access it shows package
+power as large digits and as a trace drawn against the power limit (PL1) and the idle floor, and a
+bar of where the energy went. With \fB\-\-seconds\fR it exits after that long.
 .TP
 .B top
 Observe for a few seconds, print a ranked table, and exit. Kernel threads are shown as one row.
@@ -56,11 +58,15 @@ visibility, pidfd support.
 .B verify
 Switchback test: alternate blocks with and without pausing \fIPID\fR, in random order within each
 pair, discard the start of every block, and report the change in package power with a paired
-bootstrap 95% interval. The result is saved for \fBadvise\fR.
+bootstrap 95% interval. The result is saved for \fBadvise\fR. On a terminal it draws the latest
+pair as two bars and every pair's saving on a number line with the interval so far, so you can
+watch the interval narrow and clear zero.
 .TP
 .B lockin
 Fast prediction: pause \fIPID\fR in a pseudo-random pattern of short slots and estimate the change
 in package power. Saved for \fBadvise\fR only if the interval is within \(+-25% of the effect.
+On a terminal it draws the pattern above the measured power: if pausing saves power, the power
+row follows the pattern.
 .TP
 .B lockin selftest
 Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.
@@ -76,7 +82,7 @@ Rank by \fBcpu\fR (default), \fBmem\fR, \fBio\fR or \fBenergy\fR.
 .TP
 \fB\-\-seconds\fR \fIN\fR
 How long to observe, 1 to 3600. Defaults: 5 for \fBtop\fR, 15 for \fBadvise\fR, 60 for
-\fBlockin\fR and \fBcalibrate\fR.
+\fBlockin\fR and \fBcalibrate\fR; \fBlive\fR runs until you quit.
 .TP
 \fB\-\-rows\fR \fIN\fR
 How many rows to print. Default 15.
@@ -118,6 +124,9 @@ hidden, and is shown as such rather than as zero.
 .SH EXIT STATUS
 0 on success, 1 on a runtime error or a failed self-test, 2 on invalid arguments.
 .SH ENVIRONMENT
+.TP
+.B NO_COLOR
+If set, the measuring commands draw without colour.
 .TP
 .B AVOWATT_STATE_DIR
 Where calibration and measured effects are kept. Default \fI/var/lib/avowatt\fR.
