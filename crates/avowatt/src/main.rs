@@ -1,237 +1,348 @@
-use std::collections::HashMap;
-use std::fs;
+mod doctor;
+mod live;
+mod measure;
+mod text;
+
 use std::path::Path;
+use std::process::ExitCode;
 use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use avowatt_core::procfs::{self, CpuTotals, ProcSample};
-use avowatt_core::{accounting, advice, rapl};
+use avowatt_core::sampler::{Sampler, Sort};
 
-unsafe extern "C" {
-    fn sysconf(name: i32) -> i64;
+const USAGE: &str = "\
+avowatt: find which processes use the most CPU, memory, disk and energy
+
+usage:
+  avowatt [live]    [--sort KEY]                          live view (default)
+  avowatt top       [--sort KEY] [--seconds N] [--rows N] [--json]
+  avowatt advise    [--seconds N] [--finite NAME]...      recommendations
+  avowatt doctor                                          what this machine supports
+  avowatt verify    --pid PID [--pairs N] [--block S] [--discard S] [--seed N]
+                                                          measure what pausing PID saves
+  avowatt lockin    --pid PID [--seconds N] [--slot-ms N] [--seed N]
+  avowatt lockin    selftest                              check the method on a test load
+  avowatt calibrate --idle [--seconds N]                  measure the idle power floor
+  avowatt --help | --version
+
+KEY is cpu, mem, io or energy. Energy, verify, lockin and calibrate need read access to the
+RAPL energy counter, which is root-only by default: run them with sudo.";
+
+#[derive(Debug, PartialEq, Clone, Copy)]
+enum Command {
+    Live,
+    Top,
+    Advise,
+    Doctor,
+    Verify,
+    Lockin,
+    Selftest,
+    Calibrate,
+    Help,
+    Version,
 }
-const SC_CLK_TCK: i32 = 2;
-const SC_PAGESIZE: i32 = 30;
 
-const USAGE: &str = "usage: avowatt top [--sort cpu|mem|io|energy] [--seconds N] [--rows N]\n       avowatt advise [--seconds N]";
-
-#[derive(Default)]
-struct Usage {
-    comm: String,
-    pid: u32,
-    start_time: u64,
-    kernel_thread: bool,
-    ticks: u64,
-    rss_pages: u64,
-    io_bytes: Option<u64>,
-}
-
-struct Options {
-    advise: bool,
-    sort: String,
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    command: Command,
+    sort: Sort,
     seconds: u64,
     rows: usize,
+    json: bool,
+    finite: Vec<String>,
+    pub pid: Option<u32>,
+    pub pairs: usize,
+    pub block: u64,
+    pub discard: u64,
+    pub slot_ms: u64,
+    pub seed: Option<u64>,
+    idle: bool,
 }
 
-fn options() -> Result<Options, String> {
-    let mut args = std::env::args().skip(1);
-    let advise = match args.next().as_deref() {
-        Some("top") => false,
-        Some("advise") => true,
-        _ => return Err(USAGE.into()),
-    };
-    let seconds = if advise { 15 } else { 5 };
-    let mut o = Options {
-        advise,
-        sort: "cpu".into(),
-        seconds,
-        rows: 15,
-    };
-    while let Some(flag) = args.next() {
-        let value = args.next().ok_or(USAGE)?;
-        match flag.as_str() {
-            "--sort" if ["cpu", "mem", "io", "energy"].contains(&value.as_str()) => o.sort = value,
-            "--seconds" => o.seconds = value.parse().ok().filter(|&n| n > 0).ok_or(USAGE)?,
-            "--rows" => o.rows = value.parse().map_err(|_| USAGE)?,
-            _ => return Err(USAGE.into()),
-        }
-    }
-    Ok(o)
-}
-
-/// Process names are untrusted: keep escape sequences away from the terminal.
-fn sanitize(s: &str) -> String {
-    let bidi = |c: char| matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
-    s.chars()
-        .map(|c| if c.is_control() || bidi(c) { '?' } else { c })
-        .collect()
-}
-
-fn totals() -> CpuTotals {
-    fs::read_to_string("/proc/stat")
+fn number<T: std::str::FromStr + PartialOrd>(
+    flag: &str,
+    value: &str,
+    lo: T,
+    hi: T,
+) -> Result<T, String> {
+    value
+        .parse()
         .ok()
-        .and_then(|s| procfs::parse_cpu_totals(&s))
-        .unwrap_or_default()
+        .filter(|n| *n >= lo && *n <= hi)
+        .ok_or_else(|| format!("invalid value for {flag}: {value}"))
 }
 
-fn by_identity() -> HashMap<(u32, u64), ProcSample> {
-    procfs::sample_all(Path::new("/proc"))
-        .into_iter()
-        .map(|p| ((p.pid, p.start_time), p))
-        .collect()
-}
-
-fn print_advice(list: &[Usage], hz: f64, page: f64, elapsed: f64) {
-    println!("Recommendations from {elapsed:.0}s of observation:\n");
-    let mut found = false;
-    for u in list
-        .iter()
-        .filter(|u| !u.kernel_thread && u.pid != std::process::id())
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
+    let mut args = args.into_iter().peekable();
+    let command = match args.peek().map(String::as_str) {
+        Some("live") => Command::Live,
+        Some("top") => Command::Top,
+        Some("advise") => Command::Advise,
+        Some("doctor") => Command::Doctor,
+        Some("verify") => Command::Verify,
+        Some("lockin") => Command::Lockin,
+        Some("calibrate") => Command::Calibrate,
+        Some("-h" | "--help" | "help") => Command::Help,
+        Some("-V" | "--version") => Command::Version,
+        Some(other) if !other.starts_with("--") => return Err(format!("unknown command: {other}")),
+        _ => Command::Live,
+    };
+    if args
+        .peek()
+        .is_some_and(|a| !a.starts_with("--") || command != Command::Live)
     {
-        let large = u.rss_pages as f64 * page >= advice::LARGE_MEMORY_BYTES as f64;
-        let observed = advice::Observed {
-            cpu_percent: u.ticks as f64 / hz / elapsed * 100.0,
-            io_bytes_per_s: u.io_bytes.map(|b| b as f64 / elapsed),
-            private_bytes: large
-                .then(|| procfs::private_bytes(Path::new("/proc"), u.pid, u.start_time))
-                .flatten(),
+        args.next();
+    }
+    let mut o = Options {
+        command,
+        sort: Sort::Cpu,
+        seconds: match command {
+            Command::Advise => 15,
+            Command::Lockin => 60,
+            Command::Calibrate => 60,
+            _ => 5,
+        },
+        rows: 15,
+        json: false,
+        finite: Vec::new(),
+        pid: None,
+        pairs: 12,
+        block: 60,
+        discard: 10,
+        slot_ms: 250,
+        seed: None,
+        idle: false,
+    };
+    if command == Command::Lockin && args.peek().map(String::as_str) == Some("selftest") {
+        args.next();
+        o.command = Command::Selftest;
+    }
+    while let Some(flag) = args.next() {
+        let allowed: &[&str] = match o.command {
+            Command::Live => &["--sort"],
+            Command::Top => &["--sort", "--seconds", "--rows", "--json"],
+            Command::Advise => &["--seconds", "--finite"],
+            Command::Verify => &["--pid", "--pairs", "--block", "--discard", "--seed"],
+            Command::Lockin => &["--pid", "--seconds", "--slot-ms", "--seed"],
+            Command::Calibrate => &["--idle", "--seconds"],
+            Command::Doctor | Command::Selftest | Command::Help | Command::Version => &[],
         };
-        for line in advice::advise(&observed) {
-            found = true;
-            println!("  {} (pid {}) {line}", sanitize(&u.comm), u.pid);
+        if !allowed.contains(&flag.as_str()) {
+            return Err(format!("unexpected argument: {flag}"));
+        }
+        match flag.as_str() {
+            "--json" => {
+                o.json = true;
+                continue;
+            }
+            "--idle" => {
+                o.idle = true;
+                continue;
+            }
+            _ => {}
+        }
+        let value = args.next().ok_or(format!("{flag} needs a value"))?;
+        let v = value.as_str();
+        match flag.as_str() {
+            "--sort" => {
+                o.sort = match v {
+                    "cpu" => Sort::Cpu,
+                    "mem" => Sort::Memory,
+                    "io" => Sort::Io,
+                    "energy" => Sort::Energy,
+                    _ => return Err(format!("invalid value for --sort: {v}")),
+                }
+            }
+            "--seconds" => o.seconds = number(&flag, v, 1, 3600)?,
+            "--rows" => o.rows = number(&flag, v, 0, usize::MAX)?,
+            "--finite" => o.finite.push(value),
+            "--pid" => o.pid = Some(number(&flag, v, 1, u32::MAX)?),
+            "--pairs" => o.pairs = number(&flag, v, 2, 100)?,
+            "--block" => o.block = number(&flag, v, 2, 600)?,
+            "--discard" => o.discard = number(&flag, v, 0, 599)?,
+            "--slot-ms" => o.slot_ms = number(&flag, v, 50, 5000)?,
+            "--seed" => o.seed = Some(number(&flag, v, 0, u64::MAX)?),
+            _ => unreachable!("flag list and match agree"),
         }
     }
-    if !found {
-        println!("  Nothing to recommend.");
-    }
-    let hidden = list
-        .iter()
-        .filter(|u| !u.kernel_thread && u.io_bytes.is_none())
-        .count();
-    if hidden > 0 {
-        println!("\n{hidden} processes belong to other users, so only their CPU use was checked.");
+    match o.command {
+        Command::Verify | Command::Lockin if o.pid.is_none() => Err("--pid is required".into()),
+        Command::Verify if o.discard >= o.block => Err("--discard must be shorter than --block".into()),
+        Command::Lockin if o.seconds * 1000 / o.slot_ms < 16 => {
+            Err("--seconds is too short for that --slot-ms (need at least 16 slots)".into())
+        }
+        Command::Calibrate if !o.idle => Err(
+            "calibrate needs --idle, to confirm the machine is idle: close other programs and don't touch it while it measures"
+                .into(),
+        ),
+        _ => Ok(o),
     }
 }
 
-fn main() {
-    let o = match options() {
+/// Where the RAPL counters live. `AVOWATT_POWERCAP` points elsewhere, for tests with a fake counter.
+pub fn powercap() -> std::path::PathBuf {
+    std::env::var_os("AVOWATT_POWERCAP").map_or_else(|| "/sys/class/powercap".into(), Into::into)
+}
+
+fn hidden(args: &[String]) -> Option<ExitCode> {
+    match args.first().map(String::as_str) {
+        Some("__restore") => {
+            let pid = args.get(1)?.parse().ok()?;
+            let start = args.get(2)?.parse().ok()?;
+            let _ = avowatt_core::actuator::watchdog_main(Path::new("/proc"), pid, start);
+            Some(ExitCode::SUCCESS)
+        }
+        Some("__spin") => loop {
+            std::hint::black_box(0u64.wrapping_add(1));
+        },
+        _ => None,
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = hidden(&args) {
+        return code;
+    }
+    let o = match parse(args) {
         Ok(o) => o,
         Err(msg) => {
-            eprintln!("{msg}");
-            std::process::exit(2);
+            eprintln!("avowatt: {msg}\n\n{USAGE}");
+            return ExitCode::from(2);
         }
     };
-    // SAFETY: sysconf takes an integer and returns an integer.
-    let (hz, page) = unsafe { (sysconf(SC_CLK_TCK) as f64, sysconf(SC_PAGESIZE) as f64) };
-
-    let domains = rapl::packages(Path::new("/sys/class/powercap"));
-    let read_energy = || {
-        domains
-            .iter()
-            .map(|d| d.read_uj().ok())
-            .collect::<Option<Vec<u64>>>()
+    let result = match o.command {
+        Command::Help => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Command::Version => {
+            println!("avowatt {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Command::Doctor => {
+            print!("{}", doctor::report(Path::new("/proc"), Path::new("/sys")));
+            Ok(())
+        }
+        Command::Verify => measure::verify(&o),
+        Command::Lockin => measure::lockin(&o),
+        Command::Selftest => measure::selftest(),
+        Command::Calibrate => measure::calibrate(o.seconds as usize),
+        Command::Live => {
+            let sampler = Sampler::new(Path::new("/proc"), &powercap());
+            live::run(sampler, o.sort).map_err(|e| e.to_string())
+        }
+        Command::Top | Command::Advise => {
+            snapshot(&o);
+            Ok(())
+        }
     };
-    let mut energy = read_energy().filter(|e| !e.is_empty());
-    let has_energy = energy.is_some();
-
-    let mut usage: HashMap<(u32, u64), Usage> = HashMap::new();
-    let mut previous = by_identity();
-    let mut cpu_before = totals();
-    let (mut task_ticks, mut irq_ticks, mut joules, mut elapsed) = (0, 0, 0.0, 0.0);
-    let mut floor_w = f64::INFINITY;
-    let mut clock = Instant::now();
-
-    for _ in 0..o.seconds {
-        sleep(Duration::from_secs(1));
-        let current = by_identity();
-        let cpu_now = totals();
-        let dt = clock.elapsed().as_secs_f64();
-        clock = Instant::now();
-        if let (Some(before), Some(after)) = (&energy, read_energy()) {
-            let j: f64 = domains
-                .iter()
-                .zip(before.iter().zip(&after))
-                .map(|(d, (&a, &b))| d.delta_joules(a, b))
-                .sum();
-            joules += j;
-            floor_w = floor_w.min(j / dt);
-            energy = Some(after);
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("avowatt: {e}");
+            ExitCode::FAILURE
         }
-        elapsed += dt;
-        task_ticks += cpu_now.task_ticks.saturating_sub(cpu_before.task_ticks);
-        irq_ticks += cpu_now.irq_ticks.saturating_sub(cpu_before.irq_ticks);
-        cpu_before = cpu_now;
-
-        for (id, p) in &current {
-            let Some(old) = previous.get(id) else {
-                continue;
-            };
-            let u = usage.entry(*id).or_default();
-            u.pid = p.pid;
-            u.start_time = p.start_time;
-            u.kernel_thread = p.kernel_thread;
-            u.comm = p.comm.clone();
-            u.ticks += p.cpu_ticks.saturating_sub(old.cpu_ticks);
-            u.rss_pages = p.rss_pages.unwrap_or(0);
-            if let (Some((r1, w1)), Some((r0, w0))) = (p.io_bytes, old.io_bytes) {
-                *u.io_bytes.get_or_insert(0) += r1.saturating_sub(r0) + w1.saturating_sub(w0);
-            }
-        }
-        previous = current;
     }
+}
 
-    let list: Vec<Usage> = usage.into_values().collect();
-    if o.advise {
-        print_advice(&list, hz, page, elapsed);
-        return;
-    }
-    let ticks: Vec<u64> = list.iter().map(|u| u.ticks).collect();
-    let split = has_energy
-        .then(|| accounting::split(joules, floor_w, elapsed, task_ticks, irq_ticks, &ticks));
-
-    let visible_io = list.iter().filter(|u| u.io_bytes.is_some()).count();
-    let total_processes = list.len();
-    let mut rows: Vec<(Usage, Option<f64>)> = list
-        .into_iter()
-        .enumerate()
-        .map(|(i, u)| (u, split.as_ref().map(|s| s.process_j[i])))
+fn snapshot(o: &Options) {
+    let mut sampler = Sampler::new(Path::new("/proc"), &powercap());
+    sampler.set_finite_jobs(o.finite.clone());
+    let ticks: Vec<_> = (0..o.seconds)
+        .map(|_| {
+            sleep(Duration::from_secs(1));
+            sampler.tick()
+        })
         .collect();
-    match o.sort.as_str() {
-        "mem" => rows.sort_by_key(|r| std::cmp::Reverse(r.0.rss_pages)),
-        "io" => rows.sort_by_key(|r| std::cmp::Reverse(r.0.io_bytes)),
-        _ => rows.sort_by_key(|r| std::cmp::Reverse(r.0.ticks)),
+    let mut summary = sampler.summarize(&ticks);
+    let status = sampler.energy_status();
+    let out = if o.command == Command::Advise {
+        summary.sort(Sort::Cpu);
+        text::advice(&summary, &sampler.advice(&summary))
+    } else {
+        summary.collapse_kernel_threads();
+        summary.sort(o.sort);
+        if o.json {
+            text::json(&summary, status, o.rows)
+        } else {
+            text::table(&summary, status, o.rows)
+        }
+    };
+    print!("{out}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(s: &str) -> Result<Options, String> {
+        parse(s.split_whitespace().map(String::from))
     }
 
-    println!(
-        "{:>8}  {:<20} {:>7} {:>10} {:>10} {:>9}",
-        "PID", "NAME", "CPU%", "RSS MB", "IO KB/s", "ENERGY J"
-    );
-    for (u, j) in rows.iter().take(o.rows) {
-        let io = u.io_bytes.map_or("n/a".into(), |b| {
-            format!("{:.1}", b as f64 / 1024.0 / elapsed)
-        });
-        println!(
-            "{:>8}  {:<20} {:>7.1} {:>10.1} {:>10} {:>9}",
-            u.pid,
-            sanitize(&u.comm),
-            u.ticks as f64 / hz / elapsed * 100.0,
-            u.rss_pages as f64 * page / 1e6,
-            io,
-            j.map_or("n/a".into(), |j| format!("{j:.2}")),
+    #[test]
+    fn defaults_to_live() {
+        assert_eq!(p("").unwrap().command, Command::Live);
+        let o = p("--sort mem").unwrap();
+        assert_eq!((o.command, o.sort), (Command::Live, Sort::Memory));
+        assert_eq!(p("live --sort io").unwrap().sort, Sort::Io);
+    }
+
+    #[test]
+    fn top_and_advise_flags() {
+        let o = p("top --json --seconds 2 --rows 3").unwrap();
+        assert_eq!((o.json, o.seconds, o.rows), (true, 2, 3));
+        assert_eq!(
+            p("advise --finite a --finite b").unwrap().finite,
+            vec!["a", "b"]
         );
     }
-    println!("\nI/O visible for {visible_io} of {total_processes} processes.");
-    match split {
-        Some(s) => println!(
-            "CPU package energy over {elapsed:.1}s: {:.2} J = baseline {:.2} (provisional floor) + processes {:.2} + irq {:.2} + unattributed {:.2} + residual {:+.2}\nPer-process energy is an estimate (cputime-v1 split of measured energy).",
-            s.measured_j,
-            s.baseline_j,
-            s.process_j.iter().sum::<f64>(),
-            s.irq_j,
-            s.unattributed_j,
-            s.residual_j
-        ),
-        None if domains.is_empty() => println!("No RAPL package domain found: energy not shown."),
-        None => println!("RAPL energy is root-only: run with sudo to see energy."),
+
+    #[test]
+    fn measurement_commands() {
+        let o = p("verify --pid 42 --pairs 4 --block 20 --discard 5 --seed 9").unwrap();
+        assert_eq!(
+            (o.pid, o.pairs, o.block, o.discard, o.seed),
+            (Some(42), 4, 20, 5, Some(9))
+        );
+        let o = p("verify --pid 1").unwrap();
+        assert_eq!(
+            (o.pairs, o.block, o.discard),
+            (12, 60, 10),
+            "defaults from the design"
+        );
+        assert_eq!(p("lockin --pid 3").unwrap().seconds, 60);
+        assert_eq!(p("lockin selftest").unwrap().command, Command::Selftest);
+        assert_eq!(p("calibrate --idle").unwrap().command, Command::Calibrate);
+        assert_eq!(p("doctor").unwrap().command, Command::Doctor);
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        for bad in [
+            "frob",
+            "top --sort x",
+            "top --seconds 0",
+            "top --rows",
+            "advise --json",
+            "live x",
+            "verify",
+            "verify --pid 0",
+            "verify --pid 5 --block 10 --discard 10",
+            "lockin",
+            "lockin --pid 5 --seconds 1 --slot-ms 250",
+            "calibrate",
+            "doctor --json",
+            "verify --pid 5 --pairs 1",
+            "lockin selftest --pid 3",
+        ] {
+            assert!(p(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn help_and_version() {
+        assert_eq!(p("--help").unwrap().command, Command::Help);
+        assert_eq!(p("--version").unwrap().command, Command::Version);
     }
 }

@@ -2,11 +2,13 @@ use std::fs::{self, File};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
-const PF_KTHREAD: u64 = 0x0020_0000;
+pub const PF_KTHREAD: u64 = 0x0020_0000;
 
 #[derive(Debug, PartialEq)]
 pub struct Stat {
     pub comm: String,
+    pub state: char,
+    pub ppid: u32,
     pub flags: u64,
     pub cpu_ticks: u64,
     pub start_time: u64,
@@ -21,6 +23,8 @@ pub fn parse_stat(line: &str) -> Option<Stat> {
     let num = |i: usize| f.get(i)?.parse::<u64>().ok();
     Some(Stat {
         comm,
+        state: f.first()?.chars().next()?,
+        ppid: num(1)? as u32,
         flags: num(6)?,
         cpu_ticks: num(11)? + num(12)?,
         start_time: num(19)?,
@@ -91,6 +95,13 @@ pub fn sample_process(proc_root: &Path, pid: u32) -> Option<ProcSample> {
     })
 }
 
+/// Real and effective user id from `/proc/<pid>/status`.
+pub fn parse_uids(status: &str) -> Option<(u32, u32)> {
+    let line = status.lines().find_map(|l| l.strip_prefix("Uid:"))?;
+    let mut ids = line.split_whitespace().map(|x| x.parse::<u32>().ok());
+    Some((ids.next()??, ids.next()??))
+}
+
 fn parse_private_bytes(rollup: &str) -> Option<u64> {
     let field = |key: &str| {
         rollup.lines().find_map(|l| {
@@ -135,6 +146,7 @@ mod tests {
         let p = parse_stat(s).unwrap();
         assert_eq!(p.comm, "a) R 1 (b");
         assert_eq!((p.cpu_ticks, p.start_time), (42, 999));
+        assert_eq!((p.state, p.ppid), ('S', 1));
     }
 
     #[test]
@@ -153,6 +165,13 @@ mod tests {
                 irq_ticks: 5
             }
         );
+    }
+
+    #[test]
+    fn uids_are_real_then_effective() {
+        let s = "Name:\tx\nUid:\t1000\t0\t0\t0\nGid:\t5\n";
+        assert_eq!(parse_uids(s), Some((1000, 0)));
+        assert_eq!(parse_uids("Uid:\t7\n"), None);
     }
 
     #[test]
