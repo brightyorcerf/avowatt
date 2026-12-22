@@ -1,84 +1,140 @@
 # avowatt
 
-A Linux profiler that finds which processes use the most CPU, memory, disk and energy, recommends
-ways to save resources, and **measures whether its own advice is right**.
+avowatt is a Linux profiler that shows you which processes use the most CPU, memory, disk, and energy, suggests what to do about it, and then does something most profilers never do: it checks whether its own advice is right.
 
-> **When a profiler tells you which process to stop, is it right?** Energy tools split the CPU's
-> measured energy among processes by CPU time and tell you to stop the biggest one. avowatt can
-> test that advice: it pauses the process in a randomized pattern and measures what package power
-> actually does.
+```
+$ sudo avowatt verify --pid 16597
+Change in CPU package power: saving +13.21 W (95% interval +12.98 to +13.43 W, n=6)
+Pausing it lowered package power.
+```
+
+## The question that started this
+
+Open any energy tool and it tells you something like "Firefox used 31% of your energy." Here's a fun thing to sit with: no hardware in your laptop measures energy per process. Not one sensor. The CPU only knows how much energy the whole chip used. Every per-process number you have ever seen is a share someone calculated, usually by splitting the total in proportion to CPU time.
+
+That's a reasonable guess. But it's a guess, and it quietly assumes that every second of CPU time costs the same. So I wanted to know: when a profiler tells you to stop the biggest process, how much do you actually save?
+
+It turns out you can measure that directly. You don't ask the process how much it costs. You take it away for a moment and watch what the chip does.
+
+## Building the intuition
+
+Picture the power draw of your laptop as a wiggly line. It's never still. Wi-Fi wakes up, the compositor redraws the screen, a browser tab fires a timer. Now imagine you pause one process for a second and the line drops by 2 watts. Did the pause cause that drop, or did something else happen to go quiet at the same moment?
+
+With one pause, you can't tell. With hundreds of pauses in a pattern nobody else in the system follows, you can. That's the idea behind avowatt's two measurement modes.
+
+Switchback (`avowatt verify`) alternates blocks with and without the pause, in random order, and throws away the first seconds of each block while the chip settles. Compare the "with" and "without" blocks pair by pair, and the background noise averages out while the real effect stays.
+
+Lock-in (`avowatt lockin`) borrows a trick from physics labs. A lock-in amplifier can pull out a signal far weaker than the noise around it, as long as you know the exact rhythm the signal follows. avowatt pauses the process in a pseudo-random rhythm of quarter-second slots (a 9-bit sequence that only repeats after 511 steps), then asks how much of the power line moves in step with that rhythm. Anything that doesn't move in step is, by construction, someone else's noise.
+
+Both modes report a 95% confidence interval, and the self-test also runs a placebo: the same rhythm with no actual pausing. If the placebo ever "finds" an effect, the method is broken, and avowatt says so.
+
+## What I found on my own laptop
+
+This is where it got fun. I ran a test program that is busy for a fixed share of every 10 milliseconds and measured what pausing it saved:
+
+| CPU used | Core speed | Power saved by pausing it |
+|---:|---:|---:|
+| 31% | 1.4 GHz | 0.20 W |
+| 41% | 1.5 GHz | 0.39 W |
+| 51% | 3.5 GHz | 6.53 W |
+| 71% | 4.3 GHz | 11.56 W |
+
+Going from 41% to 51% CPU made the program about 17 times more expensive. Splitting by CPU time predicts 1.25 times.
+
+The column that explains it is core speed. At 41% the chip stays in a calm, efficient gear. At 51% it decides the work matters and shifts up to 3.5 GHz. Running faster needs a higher voltage, and the power a chip burns grows with frequency times voltage squared, so a small step up in speed costs a big step up in watts.
+
+To check that this really is the cause, I locked every core to one speed and ran it again:
+
+| CPU used | Saved at 1.4 GHz | Saved at 3.0 GHz |
+|---:|---:|---:|
+| 41% | 0.03 W | 2.62 W |
+| 51% | -0.06 W | 3.31 W |
+| 71% | 0.00 W | 4.73 W |
+
+At a fixed 3 GHz, every unit of CPU costs the same 6.5 W per full core, and the jump disappears. So CPU-time attribution is right within one gear and wrong across gears. A process that nudges your CPU into a higher gear gets charged like any other, while it's responsible for far more of the bill.
+
+This is one machine, one kind of test program, and one run per setting, so treat it as a strong hint rather than a law. The full method, the raw data, and the caveats are in [docs/energy-methodology.md](docs/energy-methodology.md).
+
+## Fun facts I picked up along the way
+
+- Your CPU keeps a running energy total in microjoules, and the counter wraps around. On my laptop it rolls over after about 262,000 joules, which is every few hours under load. avowatt handles the wrap, and it also notices when the machine was suspended, so a nap doesn't look like a 2,000-watt spike.
+- Reading that counter needs root on modern kernels. In 2020, researchers showed that watching energy readings closely enough could leak cryptographic keys from other programs (the Platypus attack, CVE-2020-8694). Power is information.
+- My laptop's power limit changed by itself while I was measuring: 19 W on battery, then 15 W a few minutes later on mains power. So avowatt reads the limit every time instead of trusting what it saw earlier.
+- Under full load this laptop reaches 92 °C in about 10 seconds and throttles on heat before it ever reaches its power limit.
+- A process can put almost any character in its name, including parentheses and terminal escape codes. That's why avowatt reads `/proc/<pid>/stat` from the last `)`, and why it cleans every name before printing it.
+- Process IDs get reused. If you look up PID 4242 and the original exits before you pause it, you might pause a stranger. avowatt holds a pidfd, a handle to that exact process, so a pause can never land on the wrong one.
+- If avowatt crashed while a process was paused, that process could stay frozen forever. So a tiny watchdog process waits next to it, and its only job is to resume the target the moment avowatt disappears, even after `kill -9`. There's a test that does exactly that.
 
 ## What it does
 
-| | |
+| Command | What you get |
 |---|---|
-| `avowatt` | Live view: processes, CPU package power, where the energy went, recommendations |
-| `avowatt top` | One-off ranked table by CPU, memory, disk or energy; `--json` for scripts |
-| `avowatt advise` | Recommendations, each with its evidence |
-| `avowatt verify --pid N` | Switchback A/B test: what pausing N really saves, with a 95% interval |
-| `avowatt lockin --pid N` | Faster lock-in prediction of the same saving |
-| `avowatt lockin selftest` | Checks that the method works on this machine |
-| `avowatt calibrate --idle` | Measures the idle power floor |
-| `avowatt doctor` | What this machine and user can measure |
+| `avowatt` | A live view: processes, package power, where the energy went, and suggestions |
+| `avowatt top` | A one-off table sorted by CPU, memory, disk, or energy (add `--json` for scripts) |
+| `avowatt advise` | Suggestions, each with the evidence behind it |
+| `avowatt verify --pid N` | What pausing process N really saves, with a confidence interval |
+| `avowatt lockin --pid N` | A faster estimate of the same thing |
+| `avowatt lockin selftest` | A two-minute check that the method works on your machine |
+| `avowatt calibrate --idle` | Measures your machine's idle power, so per-process numbers mean something |
+| `avowatt doctor` | What your machine and your user can measure |
 
-Principles:
-- **Measured and estimated are kept apart.** The package total comes from the CPU's RAPL counter.
-  Per-process energy is an estimate (energy above the idle floor, split by CPU time) and is labelled
-  as one. All rows add up to the measured total, with a signed residual shown.
-- **Missing is not zero.** Values avowatt can't read (other users' disk I/O, energy without root)
-  are shown as missing.
-- **Advice states its evidence**: measured saving, predicted saving, or only a CPU share.
-- **Safe interventions.** Only your own processes, pinned with a pidfd, never avowatt's own
-  terminal or the desktop, and a watchdog process resumes the target even if avowatt is killed.
+A few rules avowatt follows everywhere:
+
+- It keeps measured and estimated apart. The chip total is measured. Per-process energy is an estimate and is labelled as one. All the rows add up to the measured total, and whatever is left over is shown as a signed residual.
+- Missing isn't zero. If avowatt can't read something, such as another user's disk activity, it shows the value as missing.
+- Advice shows its evidence: a measured saving, a predicted one, or just a CPU share.
+- It only pauses your own processes, and never your shell, your terminal, or the desktop.
 
 ## Install
 
-Debian or Ubuntu, with a stable Rust toolchain:
+You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
+
+```
+sudo apt install ./avowatt_0.1.0_amd64.deb
+```
+
+To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
 sudo apt install ./target/avowatt_0.1.0_amd64.deb
 ```
 
-Or `cargo build --release` and use `target/release/avowatt`. Linux 5.3 or later.
+Or run `cargo build --release` and use `target/release/avowatt`.
 
-## Use
+## Try it
 
 ```
-avowatt                          # live view (add sudo to see energy)
-avowatt top --sort mem
-sudo avowatt top --sort energy --json
+avowatt                          # live view (use sudo to see energy)
+sudo avowatt calibrate --idle    # once, with the machine idle for a minute
+sudo avowatt top --sort energy
 avowatt advise
-sudo avowatt lockin selftest     # about 2 minutes
-sudo avowatt verify --pid 1234   # about 24 minutes by default
+sudo avowatt lockin selftest
+sudo avowatt verify --pid 1234   # about 24 minutes with the default settings
 man avowatt
 ```
 
-Energy needs root because RAPL counters are root-only on current kernels (CVE-2020-8694). Under
-sudo, avowatt still only acts on your own processes.
+Under sudo, avowatt still only acts on the processes of the user who ran it.
 
-## Results so far
+## How it's built
 
-From randomized pause experiments on one laptop (Intel i7-1165G7): stopping a process that uses
-41% of a CPU saved 0.4 W, while one using 51% saved 6.5 W. The jump coincides with the core moving
-from about 1.5 GHz to 3.5 GHz, which CPU-time attribution cannot see. Details, limits and raw data:
-[docs/energy-methodology.md](docs/energy-methodology.md).
+- `crates/avowatt-core` is a library with no UI: sampling, energy accounting, advice, the pause machinery, and the statistics.
+- `crates/avowatt` is the command-line tool and the live view.
+- `experiments/m0` holds the experiments and their raw results.
+- `docs/architecture.md` is the design and the research plan. `docs/energy-methodology.md` explains how the numbers are made.
 
-## Project layout
-
-- `crates/avowatt-core`: UI-free library (sampling, accounting, advice, interventions, statistics)
-- `crates/avowatt`: command-line tool and live view
-- `experiments/m0`: feasibility experiments and their raw results
-- `docs/architecture.md`: design and research plan; `docs/energy-methodology.md`: how the numbers work
-
-## Development
+To work on it:
 
 ```
 make test      # unit and end-to-end tests
 make lint      # rustfmt and clippy
-make release   # .deb, tarballs and SHA256SUMS in target/dist
+make release   # .deb, tarball, and SHA256SUMS in target/dist
 ```
 
-## Licence
+## Where this is going
+
+The next question is the one I find most interesting. When your laptop is pinned at its power limit, pausing one process might save almost nothing, because the other processes speed up into the freed budget, like cars filling a lane the moment it opens. Testing that properly takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
+
+## License
 
 MIT
