@@ -123,7 +123,7 @@ pub fn record_effect(dir: &Path, effect: Effect) -> io::Result<()> {
     save(&dir.join("effects.json"), &all)
 }
 
-/// The most trustworthy result for a process name: a verified one beats a prediction.
+/// The latest result for a process name and method, across all actions.
 pub fn best_effect<'a>(effects: &'a [Effect], name: &str, method: Method) -> Option<&'a Effect> {
     effects
         .iter()

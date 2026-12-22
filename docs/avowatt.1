@@ -1,0 +1,134 @@
+.TH AVOWATT 1 "December 2026" "avowatt 0.1.0" "User Commands"
+.SH NAME
+avowatt \- find which processes use the most CPU, memory, disk and energy, and test what stopping them saves
+.SH SYNOPSIS
+.B avowatt
+[\fBlive\fR] [\fB\-\-sort\fR \fIKEY\fR]
+.br
+.B avowatt top
+[\fB\-\-sort\fR \fIKEY\fR] [\fB\-\-seconds\fR \fIN\fR] [\fB\-\-rows\fR \fIN\fR] [\fB\-\-json\fR]
+.br
+.B avowatt advise
+[\fB\-\-seconds\fR \fIN\fR] [\fB\-\-finite\fR \fINAME\fR]...
+.br
+.B avowatt doctor
+.br
+.B avowatt verify
+\fB\-\-pid\fR \fIPID\fR [\fB\-\-pairs\fR \fIN\fR] [\fB\-\-block\fR \fIS\fR] [\fB\-\-discard\fR \fIS\fR] [\fB\-\-seed\fR \fIN\fR]
+.br
+.B avowatt lockin
+\fB\-\-pid\fR \fIPID\fR [\fB\-\-seconds\fR \fIN\fR] [\fB\-\-slot\-ms\fR \fIN\fR] [\fB\-\-seed\fR \fIN\fR]
+.br
+.B avowatt lockin selftest
+.br
+.B avowatt calibrate \-\-idle
+[\fB\-\-seconds\fR \fIN\fR]
+.SH DESCRIPTION
+.B avowatt
+reads per-process counters from
+.I /proc
+and CPU package energy from the kernel's RAPL interface, ranks processes by resource use, and
+recommends ways to save resources. Unlike other profilers it can also measure what an action
+actually saves, by pausing a process in a randomized pattern and comparing package power.
+.PP
+The package total is measured. The energy shown for each process is an estimate: measured energy
+above a baseline, split by CPU time (model \fBcputime-v1\fR). All rows, including baseline,
+interrupts, unattributed CPU time and a signed residual, add up to the measured total.
+.SH COMMANDS
+.TP
+.B live
+Interactive view, updated every second. This is the default.
+.TP
+.B top
+Observe for a few seconds, print a ranked table, and exit. Kernel threads are shown as one row.
+.TP
+.B advise
+Observe for a few seconds, print recommendations with their evidence, and exit. A busy process is
+ranked by its measured saving from \fBverify\fR, then its predicted saving from \fBlockin\fR, then
+its share of package energy, then its CPU use. A program that finishes on its own (a compiler, an
+encoder) is not told to pause while the CPU is at its power limit, because that delays the work
+rather than removing it.
+.TP
+.B doctor
+Show what this machine and user can measure: energy access, power limits, power source, I/O
+visibility, pidfd support.
+.TP
+.B verify
+Switchback test: alternate blocks with and without pausing \fIPID\fR, in random order within each
+pair, discard the start of every block, and report the change in package power with a paired
+bootstrap 95% interval. The result is saved for \fBadvise\fR.
+.TP
+.B lockin
+Fast prediction: pause \fIPID\fR in a pseudo-random pattern of short slots and estimate the change
+in package power. Saved for \fBadvise\fR only if the interval is within \(+-25% of the effect.
+.TP
+.B lockin selftest
+Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.
+Passes if the real effect is resolved within \(+-20% and the placebo interval includes zero.
+.TP
+.B calibrate \-\-idle
+Measure idle package power. Saved as the baseline for the current power source (mains or battery)
+only if readings vary by less than 5%.
+.SH OPTIONS
+.TP
+\fB\-\-sort\fR \fIKEY\fR
+Rank by \fBcpu\fR (default), \fBmem\fR, \fBio\fR or \fBenergy\fR.
+.TP
+\fB\-\-seconds\fR \fIN\fR
+How long to observe, 1 to 3600. Defaults: 5 for \fBtop\fR, 15 for \fBadvise\fR, 60 for
+\fBlockin\fR and \fBcalibrate\fR.
+.TP
+\fB\-\-rows\fR \fIN\fR
+How many rows to print. Default 15.
+.TP
+.B \-\-json
+Print JSON. The format may change until version 1.0.
+.TP
+\fB\-\-finite\fR \fINAME\fR
+Also treat program \fINAME\fR as a job that finishes on its own.
+.TP
+\fB\-\-pid\fR \fIPID\fR
+The process to act on. It must belong to you. avowatt refuses itself, the processes that started
+it, kernel threads, and desktop or system processes whose pause could freeze the machine.
+.TP
+\fB\-\-pairs\fR \fIN\fR, \fB\-\-block\fR \fIS\fR, \fB\-\-discard\fR \fIS\fR
+For \fBverify\fR: number of block pairs (default 12), block length in seconds (default 60),
+and seconds discarded at the start of each block (default 10). The default run takes 24 minutes.
+.TP
+\fB\-\-slot\-ms\fR \fIN\fR
+For \fBlockin\fR: slot length in milliseconds (default 250).
+.TP
+\fB\-\-seed\fR \fIN\fR
+Seed for the random pattern, to repeat a run exactly.
+.SH SAFETY
+Pausing uses a pidfd, so a signal never reaches a different process that reuses the PID. A separate
+watchdog process resumes the target if avowatt exits for any reason, including SIGKILL.
+.SH KEYS
+.B q
+quit,
+.B c m i e
+sort by CPU, memory, disk or energy, arrows and page keys scroll.
+.SH PERMISSIONS
+Energy counters are readable only by root on current kernels, because fast energy readings can
+leak secrets from other programs (CVE-2020-8694). Run with
+.BR sudo (8)
+to see energy and to use \fBverify\fR, \fBlockin\fR and \fBcalibrate\fR. Under sudo, avowatt still
+acts only on the invoking user's processes. Without root, disk use of other users' processes is
+hidden, and is shown as such rather than as zero.
+.SH EXIT STATUS
+0 on success, 1 on a runtime error or a failed self-test, 2 on invalid arguments.
+.SH ENVIRONMENT
+.TP
+.B AVOWATT_STATE_DIR
+Where calibration and measured effects are kept. Default \fI/var/lib/avowatt\fR.
+.SH FILES
+.TP
+.I /sys/class/powercap/intel-rapl:*/energy_uj
+Package energy counter.
+.TP
+.I /var/lib/avowatt/floor.json, /var/lib/avowatt/effects.json
+Calibrated idle floor and measured effects.
+.SH SEE ALSO
+.BR top (1),
+.BR powertop (8),
+.BR proc (5)

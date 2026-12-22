@@ -1,0 +1,8 @@
+# 2026-12-21 00:46:57 ac=0 load=0.61 seconds=40
+REAL    duty=100% cpu_used=102% MHz= 4168 saving=+13.552 W CI [+13.261, +13.913] W_per_cpu=+13.28 spread=6.76 W
+PLACEBO duty= 20% cpu_used= 20% MHz= 1416 saving=-0.118 W CI [-0.454, +0.182] W_per_cpu=-0.58 spread=0.57 W
+REAL    duty= 70% cpu_used= 71% MHz= 4272 saving=+11.557 W CI [+11.329, +11.701] W_per_cpu=+16.31 spread=5.41 W
+REAL    duty= 20% cpu_used= 21% MHz= 1354 saving=-0.010 W CI [-0.239, +0.225] W_per_cpu=-0.05 spread=0.72 W
+REAL    duty= 50% cpu_used= 51% MHz= 3548 saving=+6.529 W CI [+5.985, +6.997] W_per_cpu=+12.92 spread=3.11 W
+REAL    duty= 30% cpu_used= 31% MHz= 1387 saving=+0.197 W CI [+0.062, +0.327] W_per_cpu=+0.64 spread=0.42 W
+REAL    duty= 40% cpu_used= 41% MHz= 1474 saving=+0.387 W CI [+0.293, +0.568] W_per_cpu=+0.95 spread=0.50 W

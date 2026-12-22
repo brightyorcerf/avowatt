@@ -1,0 +1,10 @@
+# 2026-12-21 23:02:45 seconds=40
+# all cores held at 1400 MHz
+REAL    duty= 40% cpu_used= 41% MHz= 1393 saving=+0.028 W CI [-0.045, +0.089] W_per_cpu=+0.07 spread=0.13 W
+REAL    duty= 70% cpu_used= 71% MHz= 1393 saving=+0.001 W CI [-0.060, +0.049] W_per_cpu=+0.00 spread=0.12 W
+REAL    duty= 50% cpu_used= 51% MHz= 1393 saving=-0.064 W CI [-0.220, +0.058] W_per_cpu=-0.13 spread=0.26 W
+# all cores held at 3000 MHz
+REAL    duty= 40% cpu_used= 40% MHz= 2975 saving=+2.621 W CI [+2.583, +2.645] W_per_cpu=+6.49 spread=1.29 W
+REAL    duty= 70% cpu_used= 71% MHz= 2979 saving=+4.726 W CI [+4.685, +4.761] W_per_cpu=+6.67 spread=2.32 W
+REAL    duty= 50% cpu_used= 50% MHz= 2978 saving=+3.305 W CI [+3.258, +3.379] W_per_cpu=+6.56 spread=1.63 W
+# speed range restored=True

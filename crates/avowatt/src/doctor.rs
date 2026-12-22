@@ -42,7 +42,7 @@ pub fn report(proc_root: &Path, sys_root: &Path) -> String {
         format!(
             "{}, {} online",
             model.unwrap_or_else(|| "unknown".into()),
-            sys::online_cpus()
+            std::thread::available_parallelism().map_or(1, |n| n.get())
         ),
     );
     line(
