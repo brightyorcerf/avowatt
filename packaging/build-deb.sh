@@ -12,6 +12,8 @@ trap 'rm -rf "$root"' EXIT
 chmod 755 "$root"
 install -Dm755 "$bin" "$root/usr/bin/avowatt"
 strip "$root/usr/bin/avowatt"
+install -Dm755 packaging/setup-access "$root/usr/libexec/avowatt/setup-access"
+install -Dm755 packaging/powercap-grant "$root/usr/libexec/avowatt/powercap-grant"
 install -d "$root/usr/share/man/man1" "$root/usr/share/doc/avowatt" "$root/DEBIAN"
 gzip -9nc docs/avowatt.1 > "$root/usr/share/man/man1/avowatt.1.gz"
 chmod 644 "$root/usr/share/man/man1/avowatt.1.gz"

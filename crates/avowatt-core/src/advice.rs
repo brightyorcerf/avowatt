@@ -9,6 +9,12 @@ const IDLE_CPU_PERCENT: f64 = 0.5;
 const HEAVY_IO_BYTES_PER_S: f64 = 10_000_000.0;
 /// Starts of one program name within the window that suggest a restart loop.
 pub const CHURN_STARTS: usize = 5;
+/// Wakeups per second that make a mostly idle process worth a mention. Intel's PowerTOP primer
+/// cites a whole idle desktop at about 3 a second, so this is a deliberately high bar: only
+/// clear cases are named, and the advice is labelled a heuristic.
+pub const FREQUENT_WAKEUPS_PER_S: f64 = 100.0;
+/// The wakeup rule is about mostly idle processes; a busier one is covered by the CPU rules.
+const WAKER_MAX_CPU_PERCENT: f64 = 10.0;
 
 /// Programs that do a fixed amount of work and then exit. Pausing them delays the work
 /// rather than removing it.
@@ -28,6 +34,7 @@ pub enum Rule {
     Busy,
     HeavyDisk,
     IdleMemory,
+    FrequentWakeups,
     RestartLoop,
 }
 
@@ -38,6 +45,8 @@ pub struct Observed<'a> {
     /// `None` means not observable. A rule that needs it stays silent.
     pub io_bytes_per_s: Option<f64>,
     pub private_bytes: Option<u64>,
+    /// How often the process woke up over the measuring window, if it was measured.
+    pub wakeups_per_s: Option<f64>,
     /// Share of dynamic package energy (`cputime-v1`), if energy was available.
     pub energy_share: Option<f64>,
     pub regime: Option<Regime>,
@@ -165,6 +174,20 @@ pub fn advise(o: &Observed) -> Vec<Advice> {
             });
         }
     }
+    if let Some(w) = o.wakeups_per_s
+        && w >= FREQUENT_WAKEUPS_PER_S
+        && o.cpu_percent < WAKER_MAX_CPU_PERCENT
+    {
+        out.push(Advice {
+            rule: Rule::FrequentWakeups,
+            text: format!(
+                "woke up about {w:.0} times a second while using only {:.1}% of one CPU. Each wakeup keeps the CPU from sleeping deeply, so see if it can wait longer between checks.",
+                o.cpu_percent
+            ),
+            evidence: "voluntary context switches from /proc/<pid>/task/*/status (a heuristic: avowatt cannot measure what wakeups cost)".into(),
+            rank: (0, w),
+        });
+    }
     out
 }
 
@@ -275,6 +298,30 @@ mod tests {
             ..Default::default()
         });
         assert!(a[0].evidence.contains("on a process with this name"));
+    }
+
+    #[test]
+    fn frequent_waker_is_flagged_only_when_measured_and_not_busy() {
+        let waker = |w, cpu| {
+            advise(&Observed {
+                wakeups_per_s: w,
+                cpu_percent: cpu,
+                ..Default::default()
+            })
+        };
+        let a = waker(Some(450.0), 2.0);
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].rule, Rule::FrequentWakeups);
+        assert!(a[0].text.contains("450 times a second") && a[0].evidence.contains("heuristic"));
+        assert!(waker(Some(99.0), 2.0).is_empty(), "below the threshold");
+        assert!(waker(None, 2.0).is_empty(), "not measured stays silent");
+        for cpu in [10.0, 45.0, 90.0] {
+            let busier = waker(Some(450.0), cpu);
+            assert!(
+                busier.iter().all(|a| a.rule != Rule::FrequentWakeups),
+                "{cpu}%"
+            );
+        }
     }
 
     #[test]

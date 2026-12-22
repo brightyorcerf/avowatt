@@ -161,6 +161,25 @@ fn print_lockin(label: &str, r: &LockIn) {
         Some(e) => println!("{label}: saving {}", describe(&e)),
         None => println!("{label}: not enough steady slots"),
     }
+    if let Some(f) = r.first_stage {
+        let big = if f.f.is_finite() {
+            format!("{:.0}", f.f)
+        } else {
+            "very large".into()
+        };
+        println!(
+            "  first stage: pausing cut the target's CPU use by {:.0}% of one CPU (F = {big}, {})",
+            f.cpu_drop * 100.0,
+            if f.strong() { "strong" } else { "weak" }
+        );
+        match r.watts_per_cpu() {
+            Some(k) => println!("  that is {k:.1} W per CPU of the target's own work"),
+            None => println!(
+                "  its own CPU use barely changed, so any effect works through other processes \
+                 (or is noise); no watts-per-CPU figure"
+            ),
+        }
+    }
 }
 
 pub fn lockin(o: &Options) -> Result<(), String> {
@@ -283,10 +302,11 @@ pub fn selftest() -> Result<(), String> {
     print_lockin("placebo", &placebo);
     let real_ok = real
         .estimate
-        .is_some_and(|e| e.saving_w > 0.0 && e.resolved(SELFTEST_MAX_RATIO));
+        .is_some_and(|e| e.saving_w > 0.0 && e.resolved(SELFTEST_MAX_RATIO))
+        && real.first_stage.is_some_and(|f| f.strong());
     let placebo_ok = placebo.estimate.is_some_and(|e| e.covers_zero());
     println!(
-        "real effect resolved within ±{:.0}%: {}\nplacebo interval includes zero: {}",
+        "real effect resolved within ±{:.0}% with a strong first stage: {}\nplacebo interval includes zero: {}",
         SELFTEST_MAX_RATIO * 100.0,
         if real_ok { "PASS" } else { "FAIL" },
         if placebo_ok { "PASS" } else { "FAIL" }

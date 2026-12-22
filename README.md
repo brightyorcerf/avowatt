@@ -81,7 +81,7 @@ This is one machine, one kind of test program, and one run per setting, so treat
 | `avowatt top` | A one-off table sorted by CPU, memory, disk, or energy (add `--json` for scripts) |
 | `avowatt advise` | Suggestions, each with the evidence behind it |
 | `avowatt verify --pid N` | What pausing process N really saves, with a confidence interval |
-| `avowatt lockin --pid N` | A faster estimate of the same thing |
+| `avowatt lockin --pid N` | A faster estimate of the same thing, plus a check that pausing really changed what the process was doing |
 | `avowatt lockin selftest` | A two-minute check that the method works on your machine |
 | `avowatt calibrate --idle` | Measures your machine's idle power, so per-process numbers mean something |
 | `avowatt doctor` | What your machine and your user can measure |
@@ -90,7 +90,7 @@ A few rules avowatt follows everywhere:
 
 - It keeps measured and estimated apart. The chip total is measured. Per-process energy is an estimate and is labelled as one. All the rows add up to the measured total, and whatever is left over is shown as a signed residual.
 - Missing isn't zero. If avowatt can't read something, such as another user's disk activity, it shows the value as missing.
-- Advice shows its evidence: a measured saving, a predicted one, or just a CPU share.
+- Advice shows its evidence: a measured saving, a predicted one, or just a CPU share. It also names processes that wake up hundreds of times a second while barely using the CPU, and labels that a heuristic because nobody can measure what a wakeup costs.
 - It only pauses your own processes, and never your shell, your terminal, or the desktop.
 
 ## Install
@@ -98,14 +98,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.2.0_amd64.deb
+sudo apt install ./avowatt_0.3.0_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.2.0_amd64.deb
+sudo apt install ./target/avowatt_0.3.0_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
@@ -132,6 +132,8 @@ man avowatt
 
 Under sudo, avowatt still only acts on the processes of the user who ran it.
 
+If you'd rather not use sudo on a laptop only you use, the `.deb` has an opt-in helper: `sudo /usr/libexec/avowatt/setup-access` makes the energy counters readable by an `avowatt` group (log out and in afterwards), and `--remove` undoes it. It's off by default because the same fast readings are what the Platypus attack (CVE-2020-8694) used, so don't enable it on a machine shared with people you don't trust.
+
 ## How it's built
 
 - `crates/avowatt-core` is a library with no UI: sampling, energy accounting, advice, the pause machinery, and the statistics.
@@ -144,8 +146,10 @@ To work on it:
 ```
 make test      # unit and end-to-end tests
 make lint      # rustfmt and clippy
-make release   # .deb, tarball, and SHA256SUMS in target/dist
+make release   # .deb, tarball, a software bill of materials, and SHA256SUMS in target/dist
 ```
+
+The full write-up, with the method, the results and what I did not manage to test, is in [docs/report.md](docs/report.md).
 
 ## Where this is going
 

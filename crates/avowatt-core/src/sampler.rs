@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,7 +80,22 @@ pub struct Sampler {
     hz: f64,
     effects: Vec<Effect>,
     finite_jobs: Vec<String>,
+    wakeups: VecDeque<WakeSnapshot>,
+    ticks: usize,
 }
+
+/// Voluntary context switches of every user process at one moment.
+struct WakeSnapshot {
+    at: Instant,
+    switches: HashMap<Identity, u64>,
+}
+
+/// Reading every thread's status costs milliseconds, so take a snapshot only every few ticks.
+const WAKE_SNAPSHOT_EVERY: usize = 5;
+const WAKE_SNAPSHOTS_KEPT: usize = 8;
+/// Shorter spans give rates too noisy to name a process by.
+const WAKE_MIN_SPAN_S: f64 = 10.0;
+const MAX_WAKEUP_ADVICE: usize = 3;
 
 fn read_energy(domains: &[Domain]) -> Option<Vec<u64>> {
     if domains.is_empty() {
@@ -96,6 +111,19 @@ fn read_processes(root: &Path) -> HashMap<Identity, ProcSample> {
         .collect()
 }
 
+fn wake_snapshot(root: &Path, processes: &HashMap<Identity, ProcSample>) -> WakeSnapshot {
+    WakeSnapshot {
+        at: Instant::now(),
+        switches: processes
+            .iter()
+            .filter(|(_, p)| !p.kernel_thread)
+            .filter_map(|(&(pid, start), _)| {
+                Some(((pid, start), procfs::voluntary_switches(root, pid, start)?))
+            })
+            .collect(),
+    }
+}
+
 fn read_cpu(root: &Path) -> CpuTotals {
     fs::read_to_string(root.join("stat"))
         .ok()
@@ -108,12 +136,14 @@ impl Sampler {
         let domains = rapl::packages(powercap_root);
         let source = PowerSource::detect(Path::new("/sys/class/power_supply"));
         let state = store::dir();
+        let previous = read_processes(proc_root);
+        let first = wake_snapshot(proc_root, &previous);
         Sampler {
             proc_root: proc_root.to_path_buf(),
             powercap_root: powercap_root.to_path_buf(),
             energy: read_energy(&domains),
             domains,
-            previous: read_processes(proc_root),
+            previous,
             cpu: read_cpu(proc_root),
             clock: Instant::now(),
             clocks: sys::boot_and_monotonic(),
@@ -123,6 +153,8 @@ impl Sampler {
             hz: sys::clock_ticks_per_second(),
             effects: store::load_effects(&state),
             finite_jobs: Vec::new(),
+            wakeups: VecDeque::from([first]),
+            ticks: 0,
         }
     }
 
@@ -220,10 +252,33 @@ impl Sampler {
             processes,
             started,
         };
+        self.ticks += 1;
+        if self.ticks.is_multiple_of(WAKE_SNAPSHOT_EVERY) {
+            self.wakeups
+                .push_back(wake_snapshot(&self.proc_root, &current));
+            if self.wakeups.len() > WAKE_SNAPSHOTS_KEPT {
+                self.wakeups.pop_front();
+            }
+        }
         self.previous = current;
         self.cpu = cpu;
         self.energy = energy;
         tick
+    }
+
+    /// Wakeups per second for one process between the oldest and newest snapshot that both saw
+    /// it. `None` if there are not yet two snapshots far enough apart.
+    fn wakeups_per_s(&self, id: Identity) -> Option<f64> {
+        let (old, new) = (
+            self.wakeups.iter().find(|s| s.switches.contains_key(&id))?,
+            self.wakeups
+                .iter()
+                .rev()
+                .find(|s| s.switches.contains_key(&id))?,
+        );
+        let span = new.at.duration_since(old.at).as_secs_f64();
+        (span >= WAKE_MIN_SPAN_S)
+            .then(|| new.switches[&id].saturating_sub(old.switches[&id]) as f64 / span)
     }
 
     pub fn summarize<'a>(&self, ticks: impl IntoIterator<Item = &'a Tick>) -> Summary {
@@ -250,6 +305,7 @@ impl Sampler {
                 cpu_percent: r.cpu_percent,
                 io_bytes_per_s: r.io_bytes_per_s,
                 private_bytes,
+                wakeups_per_s: self.wakeups_per_s((r.pid, r.start_time)),
                 energy_share: r
                     .energy_j
                     .zip(dynamic)
@@ -283,6 +339,13 @@ impl Sampler {
             (a.advice.rule, b.advice.rank.0)
                 .cmp(&(b.advice.rule, a.advice.rank.0))
                 .then(b.advice.rank.1.total_cmp(&a.advice.rank.1))
+        });
+        // A busy machine has many chatty processes; name only the worst few.
+        let mut wakers = 0;
+        out.retain(|r| {
+            let waker = r.advice.rule == advice::Rule::FrequentWakeups;
+            wakers += usize::from(waker);
+            !waker || wakers <= MAX_WAKEUP_ADVICE
         });
         out
     }
@@ -501,6 +564,39 @@ mod tests {
             processes,
             started: vec![],
         }
+    }
+
+    #[test]
+    fn wakeup_rate_needs_two_snapshots_far_enough_apart() {
+        let mut sampler = Sampler::new(Path::new("/proc"), Path::new("/nonexistent"));
+        let id = (7, 70);
+        let now = Instant::now();
+        let at = |secs: u64, n: u64| WakeSnapshot {
+            at: now - Duration::from_secs(30 - secs),
+            switches: HashMap::from([(id, n), ((8, 80), 5)]),
+        };
+        sampler.wakeups = VecDeque::from([at(0, 100)]);
+        assert_eq!(
+            sampler.wakeups_per_s(id),
+            None,
+            "one snapshot is not a rate"
+        );
+        sampler.wakeups = VecDeque::from([at(0, 100), at(5, 600)]);
+        assert_eq!(sampler.wakeups_per_s(id), None, "5 s is too short");
+        sampler.wakeups = VecDeque::from([at(0, 100), at(10, 1100), at(20, 3100)]);
+        assert_eq!(sampler.wakeups_per_s(id), Some(150.0));
+        assert_eq!(sampler.wakeups_per_s((9, 90)), None, "never seen");
+        // A process that appeared later is measured from its first snapshot.
+        let late = WakeSnapshot {
+            at: now - Duration::from_secs(5),
+            switches: HashMap::from([((9, 90), 10)]),
+        };
+        sampler.wakeups.push_back(late);
+        assert_eq!(
+            sampler.wakeups_per_s((9, 90)),
+            None,
+            "only one snapshot of it"
+        );
     }
 
     #[test]

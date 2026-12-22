@@ -86,6 +86,60 @@ pub fn steady_slots(codes: &[bool], powers: &[f64]) -> Vec<(bool, f64)> {
         .collect()
 }
 
+/// Did the action change what the target was doing? Compares the target's CPU use (in CPUs,
+/// per slot) between slots with and without the action, over the same steady slots lock-in uses.
+/// This is the "first stage" of an instrument: if pausing doesn't change the target's CPU use,
+/// the power effect can't be put down to the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FirstStage {
+    /// How many CPUs' worth of work the action removed from the target.
+    pub cpu_drop: f64,
+    /// F statistic of with versus without. Above about 10 is the usual bar for a strong instrument.
+    pub f: f64,
+}
+
+pub const FIRST_STAGE_MIN_F: f64 = 10.0;
+
+impl FirstStage {
+    pub fn strong(&self) -> bool {
+        self.cpu_drop > 0.0 && self.f >= FIRST_STAGE_MIN_F
+    }
+}
+
+pub fn first_stage(codes: &[bool], cpu: &[f64]) -> Option<FirstStage> {
+    let slots = steady_slots(codes, cpu);
+    let group = |applied: bool| -> Vec<f64> {
+        slots
+            .iter()
+            .filter(|s| s.0 == applied)
+            .map(|s| s.1)
+            .collect()
+    };
+    let (off, on) = (group(false), group(true));
+    if off.len() < 2 || on.len() < 2 {
+        return None;
+    }
+    let m = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let (m_off, m_on) = (m(&off), m(&on));
+    let n = (off.len() + on.len()) as f64;
+    let grand = (m_off * off.len() as f64 + m_on * on.len() as f64) / n;
+    let between =
+        off.len() as f64 * (m_off - grand).powi(2) + on.len() as f64 * (m_on - grand).powi(2);
+    let within: f64 = off.iter().map(|x| (x - m_off).powi(2)).sum::<f64>()
+        + on.iter().map(|x| (x - m_on).powi(2)).sum::<f64>();
+    let f = if within > 0.0 {
+        between / (within / (n - 2.0))
+    } else if between > 0.0 {
+        f64::INFINITY
+    } else {
+        0.0
+    };
+    Some(FirstStage {
+        cpu_drop: m_off - m_on,
+        f,
+    })
+}
+
 fn slot_saving(slots: &[(bool, f64)]) -> Option<f64> {
     let off = mean(slots.iter().filter(|s| !s.0).map(|s| s.1))?;
     let on = mean(slots.iter().filter(|s| s.0).map(|s| s.1))?;
@@ -144,6 +198,29 @@ pub fn paired_estimate(diffs: &[f64], reps: usize, seed: u64) -> Option<Estimate
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_stage_sees_a_real_drop_and_not_a_flat_line() {
+        let codes = prbs(200, 5);
+        let wobble = |i: usize| (i * 7 % 5) as f64 * 0.01;
+        let drops: Vec<f64> = codes
+            .iter()
+            .enumerate()
+            .map(|(i, &paused)| if paused { 0.02 } else { 1.0 } + wobble(i))
+            .collect();
+        let strong = first_stage(&codes, &drops).unwrap();
+        assert!((strong.cpu_drop - 0.98).abs() < 0.05, "{strong:?}");
+        assert!(strong.strong() && strong.f > 1000.0);
+
+        let flat: Vec<f64> = (0..200).map(|i| 1.0 + wobble(i)).collect();
+        let weak = first_stage(&codes, &flat).unwrap();
+        assert!(!weak.strong() && weak.f < FIRST_STAGE_MIN_F, "{weak:?}");
+
+        // CPU use that goes UP when the action is applied is not a first stage either.
+        let backwards: Vec<f64> = drops.iter().map(|d| 1.0 - d).collect();
+        assert!(!first_stage(&codes, &backwards).unwrap().strong());
+        assert_eq!(first_stage(&codes[..3], &flat[..3]), None, "too few slots");
+    }
 
     #[test]
     fn prbs_is_maximal_length_and_balanced() {

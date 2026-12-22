@@ -69,9 +69,22 @@ pub fn report(proc_root: &Path, sys_root: &Path) -> String {
                     .join(", ")
             )
         }
-        Some(_) => "present but root-only: run with sudo for energy".into(),
+        Some(_) => {
+            "present but root-only: run with sudo, or once: sudo /usr/libexec/avowatt/setup-access"
+                .into()
+        }
     };
     line("package energy", energy);
+    for z in rapl::topology(&cap) {
+        let state = match z.enabled {
+            Some(false) => ", disabled on this machine",
+            _ => "",
+        };
+        line(
+            &format!("{}{}", "  ".repeat(z.depth), z.name),
+            format!("{}{state}", z.role.describe()),
+        );
+    }
 
     let zones = limits::read(&cap);
     for z in &zones {

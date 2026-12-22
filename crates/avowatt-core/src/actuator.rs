@@ -266,6 +266,13 @@ impl Pause {
         })
     }
 
+    /// CPU time the target has used so far, in seconds. `None` once it is gone.
+    pub fn cpu_seconds(&self) -> Option<f64> {
+        let s = procfs::sample_process(Path::new("/proc"), self.target.pid)?;
+        (s.start_time == self.target.start_time)
+            .then(|| s.cpu_ticks as f64 / crate::sys::clock_ticks_per_second())
+    }
+
     pub fn set(&mut self, paused: bool) -> io::Result<()> {
         self.target
             .signal(if paused { libc::SIGSTOP } else { libc::SIGCONT })
