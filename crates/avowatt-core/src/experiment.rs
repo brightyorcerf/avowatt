@@ -5,7 +5,7 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use crate::rapl::Domain;
-use crate::stats::{self, Estimate, Rng};
+use crate::stats::{self, Estimate, FirstStage, Rng};
 
 /// Above this a reading is a counter reset, not real power.
 const MAX_PLAUSIBLE_WATTS: f64 = 2000.0;
@@ -21,11 +21,21 @@ pub trait Meter {
 /// Something that can be switched on (applied) and off.
 pub trait Action {
     fn set(&mut self, applied: bool) -> io::Result<()>;
+
+    /// CPU time the action's target has used so far, in seconds, if it can be known. Lock-in
+    /// uses it to check that the action really changes what the target does.
+    fn cpu_seconds(&mut self) -> Option<f64> {
+        None
+    }
 }
 
 impl Action for crate::actuator::Pause {
     fn set(&mut self, applied: bool) -> io::Result<()> {
         crate::actuator::Pause::set(self, applied)
+    }
+
+    fn cpu_seconds(&mut self) -> Option<f64> {
+        crate::actuator::Pause::cpu_seconds(self)
     }
 }
 
@@ -119,12 +129,25 @@ pub struct LockIn {
     pub powers: Vec<f64>,
     pub slot: Duration,
     pub estimate: Option<Estimate>,
+    /// How much the action changed the target's own CPU use. `None` if the target's CPU time
+    /// can't be read (and for a placebo, which has no target).
+    pub first_stage: Option<FirstStage>,
 }
 
 impl LockIn {
+    /// A precise positive saving. The first stage does not enter here: the saving is the effect
+    /// of the action, randomized, so it is valid even when it works through other processes (a
+    /// paused GUI app mostly saves the compositor's CPU, not its own).
     pub fn usable(&self) -> bool {
         self.estimate
             .is_some_and(|e| e.resolved(LOCKIN_MAX_RATIO) && e.saving_w > 0.0)
+    }
+
+    /// Watts saved per CPU of the target's own work removed (κ = ρ/π in the design). Only with a
+    /// strong first stage: dividing by a small, noisy CPU change gives nonsense.
+    pub fn watts_per_cpu(&self) -> Option<f64> {
+        let f = self.first_stage.filter(|f| f.strong())?;
+        Some(self.estimate?.saving_w / f.cpu_drop)
     }
 }
 
@@ -139,23 +162,31 @@ pub fn lockin(
     progress: &mut dyn FnMut(&[bool], &[f64]),
 ) -> io::Result<LockIn> {
     let codes = stats::prbs(slots, seed);
-    let powers = guarded(action, |action| {
+    let (powers, cpu) = guarded(action, |action| {
         action.set(false)?;
         sleep(settle);
         let mut powers = Vec::with_capacity(slots);
+        let mut cpu = Vec::with_capacity(slots);
         for (i, &code) in codes.iter().enumerate() {
             action.set(code)?;
+            let before = action.cpu_seconds();
             powers.push(mean_power(meter, slot)?);
+            let used = before
+                .zip(action.cpu_seconds())
+                .map(|(a, b)| (b - a) / slot.as_secs_f64());
+            cpu.push(used);
             progress(&codes[..=i], &powers);
         }
-        Ok(powers)
+        Ok((powers, cpu.into_iter().collect::<Option<Vec<f64>>>()))
     })?;
     let estimate = stats::lockin_estimate(&codes, &powers, BOOTSTRAP_REPS, seed);
+    let first_stage = cpu.and_then(|c| stats::first_stage(&codes, &c));
     Ok(LockIn {
         codes,
         powers,
         slot,
         estimate,
+        first_stage,
     })
 }
 
@@ -261,27 +292,38 @@ mod tests {
         joules: f64,
         at: Instant,
         rng: Rng,
+        /// CPU seconds the target has used.
+        cpu: f64,
     }
 
+    /// The effect on power, and whether the target's CPU use really drops when the action is on.
     #[derive(Clone)]
-    struct Shared(Arc<Mutex<World>>, f64);
+    struct Shared(Arc<Mutex<World>>, f64, bool);
 
     impl Shared {
         fn new(effect: f64) -> Shared {
+            Shared::with_cpu(effect, true)
+        }
+
+        fn with_cpu(effect: f64, responds: bool) -> Shared {
             Shared(
                 Arc::new(Mutex::new(World {
                     applied: false,
                     joules: 0.0,
                     at: Instant::now(),
                     rng: Rng::new(3),
+                    cpu: 0.0,
                 })),
                 effect,
+                responds,
             )
         }
         fn advance(&self, w: &mut World) {
             let dt = w.at.elapsed().as_secs_f64();
             let noise = (w.rng.next_u64() as f64 / u64::MAX as f64 - 0.5) * 0.2;
             w.joules += dt * (10.0 + noise - if w.applied { self.1 } else { 0.0 });
+            let busy = if self.2 && w.applied { 0.02 } else { 1.0 };
+            w.cpu += dt * (busy + noise * 0.1);
             w.at = Instant::now();
         }
     }
@@ -300,6 +342,12 @@ mod tests {
             self.advance(&mut w);
             w.applied = applied;
             Ok(())
+        }
+
+        fn cpu_seconds(&mut self) -> Option<f64> {
+            let mut w = self.0.lock().unwrap();
+            self.advance(&mut w);
+            Some(w.cpu)
         }
     }
 
@@ -323,6 +371,45 @@ mod tests {
         assert!(r.usable());
         assert_eq!(seen, 64);
         assert!(!world.0.lock().unwrap().applied);
+    }
+
+    #[test]
+    fn first_stage_gates_watts_per_cpu_but_not_the_saving() {
+        let run = |responds: bool| {
+            let world = Shared::with_cpu(4.0, responds);
+            let (mut meter, mut action) = (world.clone(), world.clone());
+            lockin(
+                &mut meter,
+                &mut action,
+                96,
+                Duration::from_millis(8),
+                Duration::ZERO,
+                1,
+                &mut |_, _| {},
+            )
+            .unwrap()
+        };
+        let real = run(true);
+        let first = real
+            .first_stage
+            .expect("the target's CPU time was readable");
+        assert!(first.strong() && first.cpu_drop > 0.8, "{first:?}");
+        assert!(real.usable());
+        let kappa = real.watts_per_cpu().unwrap();
+        assert!((kappa - 4.0 / 0.98).abs() < 1.0, "{kappa}");
+
+        // The power effect is just as real, but it doesn't run through the target's own CPU
+        // (think of a GUI app whose drawing happens in the compositor). The saving still counts;
+        // only the per-CPU figure is withheld.
+        let flat = run(false);
+        assert!(flat.estimate.unwrap().saving_w > 3.0);
+        assert!(
+            !flat.first_stage.unwrap().strong(),
+            "{:?}",
+            flat.first_stage
+        );
+        assert!(flat.usable());
+        assert_eq!(flat.watts_per_cpu(), None);
     }
 
     #[test]

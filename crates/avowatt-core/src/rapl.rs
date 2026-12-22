@@ -59,9 +59,144 @@ pub fn packages(powercap_root: &Path) -> Vec<Domain> {
         .collect()
 }
 
+/// What a RAPL domain covers. Package is what avowatt measures; the others are for context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    /// The whole CPU chip.
+    Package,
+    /// The CPU cores, a part of the package.
+    Cores,
+    /// Everything else on the chip, such as the integrated graphics. A part of the package.
+    Uncore,
+    /// Memory.
+    Memory,
+    /// The whole platform. It contains the package, so it is the closest to what the battery
+    /// loses.
+    Platform,
+    Other,
+}
+
+impl Role {
+    fn from_name(name: &str) -> Role {
+        match name {
+            n if n.starts_with("package") => Role::Package,
+            "core" => Role::Cores,
+            "uncore" => Role::Uncore,
+            "dram" => Role::Memory,
+            "psys" => Role::Platform,
+            _ => Role::Other,
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            Role::Package => "the whole CPU chip (what avowatt measures)",
+            Role::Cores => "the CPU cores, part of the package",
+            Role::Uncore => "the rest of the chip, such as graphics, part of the package",
+            Role::Memory => "memory",
+            Role::Platform => "the whole platform, closest to battery drain",
+            Role::Other => "unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Zone {
+    pub name: String,
+    pub role: Role,
+    /// 0 for a top-level zone, 1 for a zone inside it.
+    pub depth: usize,
+    pub enabled: Option<bool>,
+    /// Whether this user can read its energy counter.
+    pub readable: bool,
+}
+
+/// Every `intel-rapl` zone in tree order. The `intel-rapl-mmio` copy of the package is left out,
+/// because it reports the same energy again.
+pub fn topology(powercap_root: &Path) -> Vec<Zone> {
+    let Ok(entries) = fs::read_dir(powercap_root) else {
+        return Vec::new();
+    };
+    let mut zones: Vec<(Vec<u32>, Zone)> = entries
+        .filter_map(|e| {
+            let path = e.ok()?.path();
+            let id = path.file_name()?.to_str()?.strip_prefix("intel-rapl:")?;
+            let key: Vec<u32> = id
+                .split(':')
+                .map(|n| n.parse().ok())
+                .collect::<Option<_>>()?;
+            let name = fs::read_to_string(path.join("name"))
+                .ok()?
+                .trim()
+                .to_string();
+            Some((
+                key.clone(),
+                Zone {
+                    role: Role::from_name(&name),
+                    name,
+                    depth: key.len() - 1,
+                    enabled: fs::read_to_string(path.join("enabled"))
+                        .ok()
+                        .map(|s| s.trim() == "1"),
+                    readable: fs::File::open(path.join("energy_uj")).is_ok(),
+                },
+            ))
+        })
+        .collect();
+    zones.sort_by(|a, b| a.0.cmp(&b.0));
+    zones.into_iter().map(|(_, z)| z).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn fake_zone(root: &Path, id: &str, name: &str, enabled: &str) {
+        let dir = root.join(format!("intel-rapl:{id}"));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("name"), format!("{name}\n")).unwrap();
+        fs::write(dir.join("enabled"), format!("{enabled}\n")).unwrap();
+        fs::write(dir.join("energy_uj"), "1\n").unwrap();
+    }
+
+    #[test]
+    fn topology_is_a_tree_in_order_without_the_mmio_copy() {
+        let root = std::env::temp_dir().join(format!("avowatt-topology-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for (id, name, on) in [
+            ("1", "psys", "0"),
+            ("0:1", "uncore", "0"),
+            ("0", "package-0", "1"),
+            ("0:0", "core", "0"),
+            ("0:10", "dram", "1"),
+        ] {
+            fake_zone(&root, id, name, on);
+        }
+        fs::create_dir_all(root.join("intel-rapl-mmio:0")).unwrap();
+        fs::write(root.join("intel-rapl-mmio:0/name"), "package-0\n").unwrap();
+        fs::write(root.join("intel-rapl:0/energy_uj"), "1\n").unwrap();
+
+        let tree = topology(&root);
+        let shape: Vec<_> = tree
+            .iter()
+            .map(|z| (z.name.as_str(), z.depth, z.role))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("package-0", 0, Role::Package),
+                ("core", 1, Role::Cores),
+                ("uncore", 1, Role::Uncore),
+                ("dram", 1, Role::Memory),
+                ("psys", 0, Role::Platform),
+            ]
+        );
+        assert_eq!(tree[0].enabled, Some(true));
+        assert_eq!(tree[1].enabled, Some(false));
+        assert!(tree[0].readable);
+        fs::remove_dir_all(&root).unwrap();
+        assert!(topology(&root).is_empty());
+    }
 
     #[test]
     fn counter_wraps() {

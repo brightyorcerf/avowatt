@@ -1,0 +1,63 @@
+#!/bin/sh
+# Opt-in: lets you run avowatt without sudo, by making the CPU energy counters readable to
+# members of the avowatt group. Installed as /usr/libexec/avowatt/setup-access.
+#
+#   sudo /usr/libexec/avowatt/setup-access           turn it on for the user who ran sudo
+#   sudo /usr/libexec/avowatt/setup-access --remove  turn it off again
+#
+# Why this is not the default: reading the counters quickly can leak secrets from other
+# programs on the same CPU (the Platypus attack, CVE-2020-8694). That is a small risk on a
+# laptop only you use, and a real one on a machine shared with people you don't trust.
+set -eu
+# Fixed paths: a root helper takes nothing from its environment, and libexec ends up in a udev
+# rule that runs as root on every boot.
+libexec=/usr/libexec/avowatt
+rule=/etc/udev/rules.d/90-avowatt-powercap.rules
+group=avowatt
+state=/var/lib/avowatt
+powercap=/sys/class/powercap
+
+[ "$(id -u)" = 0 ] || { echo "run this with sudo" >&2; exit 1; }
+user=${SUDO_USER:-}
+[ -n "$user" ] && [ "$user" != root ] || {
+    echo "run it with sudo from your own account, so it knows who to add" >&2
+    exit 1
+}
+
+zones() {
+    for z in "$powercap"/intel-rapl*:*; do
+        [ -e "$z/energy_uj" ] && echo "$z"
+    done
+}
+
+if [ "${1:-}" = "--remove" ]; then
+    rm -f "$rule"
+    for z in $(zones); do chmod 0400 "$z/energy_uj" && chgrp root "$z/energy_uj"; done
+    gpasswd -d "$user" "$group" > /dev/null 2>&1 || true
+    echo "Removed. Energy readings need sudo again (the $group group and $state are left in place)."
+    exit 0
+fi
+[ $# -eq 0 ] || { echo "usage: setup-access [--remove]" >&2; exit 2; }
+
+getent group "$group" > /dev/null || groupadd --system "$group"
+usermod -aG "$group" "$user"
+mkdir -p "$state"
+chgrp "$group" "$state"
+chmod 2775 "$state"
+
+cat > "$rule" <<RULE
+# Written by avowatt setup-access. Remove it with: sudo $libexec/setup-access --remove
+SUBSYSTEM=="powercap", ACTION=="add", RUN+="$libexec/powercap-grant %S%p"
+RULE
+udevadm control --reload-rules 2> /dev/null || true
+# shellcheck disable=SC2046
+"$libexec/powercap-grant" $(zones)
+
+cat <<MSG
+Done. $user can now read the energy counters, after logging out and in again (so the new group
+takes effect). Until then, use sudo as before.
+
+Read this once: fast reads of these counters can leak secrets from other programs on the same
+CPU (CVE-2020-8694). Keep this off on a machine shared with people you don't trust.
+Undo it any time with: sudo $libexec/setup-access --remove
+MSG

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Lets members of the avowatt group read one RAPL energy counter.
+# Installed as /usr/libexec/avowatt/powercap-grant and run as root by a udev rule and by setup-access.
+#
+#   powercap-grant /sys/devices/virtual/powercap/intel-rapl/intel-rapl:0 ...
+#
+# It touches only a file named energy_uj that really lives under the powercap tree of /sys, so a
+# bad argument can't make it change the permissions of anything else.
+# AVOWATT_SYSFS and AVOWATT_GROUP exist so the tests can use a fake tree and their own group.
+# They are ignored when running as root, which is how udev and setup-access run it.
+set -eu
+sysfs=/sys
+group=avowatt
+if [ "$(id -u)" != 0 ]; then
+    sysfs=${AVOWATT_SYSFS:-$sysfs}
+    group=${AVOWATT_GROUP:-$group}
+fi
+status=0
+for zone in "$@"; do
+    file=$(realpath -e -- "$zone/energy_uj" 2> /dev/null) || {
+        echo "powercap-grant: $zone has no energy_uj" >&2
+        status=1
+        continue
+    }
+    case $file in
+        "$sysfs"/devices/virtual/powercap/*/energy_uj) ;;
+        *)
+            echo "powercap-grant: refusing $file: not a powercap energy counter" >&2
+            status=1
+            continue
+            ;;
+    esac
+    # A counter can't be a symlink or a directory by now (realpath resolved it), but check it
+    # is a plain file before changing anything.
+    [ -f "$file" ] || { echo "powercap-grant: $file is not a file" >&2; status=1; continue; }
+    chgrp "$group" "$file"
+    chmod 0440 "$file"
+done
+exit $status

@@ -50,6 +50,8 @@ ranked by its measured saving from \fBverify\fR, then its predicted saving from 
 its share of package energy, then its CPU use. A program that finishes on its own (a compiler, an
 encoder) is not told to pause while the CPU is at its power limit, because that delays the work
 rather than removing it.
+A process using under 10% of a CPU that wakes up 100 or more times a second is also named (the three
+worst), as a heuristic: avowatt cannot measure what the wakeups cost.
 .TP
 .B doctor
 Show what this machine and user can measure: energy access, power limits, power source, I/O
@@ -67,6 +69,11 @@ Fast prediction: pause \fIPID\fR in a pseudo-random pattern of short slots and e
 in package power. Saved for \fBadvise\fR only if the interval is within \(+-25% of the effect.
 On a terminal it draws the pattern above the measured power: if pausing saves power, the power
 row follows the pattern.
+It also records how much CPU the process used in each slot, and tests whether that differs between
+paused and running slots (the "first stage", an F statistic with a bar of 10). With a strong first
+stage it also prints the watts saved per CPU of the process's own work. A weak first stage does not
+reject the saving: the pause is randomized, so its effect is valid even when it works through other
+processes, such as a compositor drawing for a paused app.
 .TP
 .B lockin selftest
 Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.
@@ -121,6 +128,14 @@ leak secrets from other programs (CVE-2020-8694). Run with
 to see energy and to use \fBverify\fR, \fBlockin\fR and \fBcalibrate\fR. Under sudo, avowatt still
 acts only on the invoking user's processes. Without root, disk use of other users' processes is
 hidden, and is shown as such rather than as zero.
+.PP
+To read energy without sudo on a machine only you use, run once
+.B sudo /usr/libexec/avowatt/setup-access
+(packages only). It adds you to an \fBavowatt\fR group that may read the counters, and installs a
+udev rule that keeps it so after a reboot. Log out and in again afterwards. Undo it with
+.BR "setup-access \-\-remove" .
+It is off by default because the same fast readings are what the CVE-2020-8694 attack uses: don't
+enable it on a machine shared with people you don't trust.
 .SH EXIT STATUS
 0 on success, 1 on a runtime error or a failed self-test, 2 on invalid arguments.
 .SH ENVIRONMENT
@@ -131,6 +146,9 @@ If set, the measuring commands draw without colour.
 .B AVOWATT_STATE_DIR
 Where calibration and measured effects are kept. Default \fI/var/lib/avowatt\fR.
 .SH FILES
+.TP
+.I /usr/libexec/avowatt/setup-access
+Opt-in helper that grants read access to the energy counters (see PERMISSIONS).
 .TP
 .I /sys/class/powercap/intel-rapl:*/energy_uj
 Package energy counter.

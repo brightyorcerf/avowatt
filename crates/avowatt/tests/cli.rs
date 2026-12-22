@@ -267,3 +267,139 @@ fn verify_completes_and_records_with_a_fake_counter() {
     target.wait().unwrap();
     let _ = fs::remove_dir_all(dir);
 }
+
+fn helper(name: &str) -> Command {
+    let mut c = Command::new("sh");
+    c.arg(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packaging")
+            .join(name),
+    );
+    c
+}
+
+/// A fake /sys with one powercap zone, owned by us, as the kernel would make it (root-only).
+fn fake_sysfs(tag: &str) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+    let sys = temp(tag);
+    let zone = sys.join("devices/virtual/powercap/intel-rapl/intel-rapl:0");
+    fs::create_dir_all(&zone).unwrap();
+    fs::write(zone.join("energy_uj"), "5\n").unwrap();
+    fs::set_permissions(zone.join("energy_uj"), fs::Permissions::from_mode(0o400)).unwrap();
+    (sys, zone)
+}
+
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+fn my_group() -> String {
+    let out = Command::new("id").arg("-gn").output().unwrap();
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+#[test]
+fn powercap_grant_opens_a_real_counter_to_the_group() {
+    let (sys, zone) = fake_sysfs("grant");
+    let out = helper("powercap-grant")
+        .env("AVOWATT_SYSFS", &sys)
+        .env("AVOWATT_GROUP", my_group())
+        .arg(&zone)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(mode(&zone.join("energy_uj")), 0o440);
+    fs::remove_dir_all(&sys).unwrap();
+}
+
+#[test]
+fn powercap_grant_refuses_anything_that_is_not_a_powercap_counter() {
+    use std::os::unix::fs::PermissionsExt;
+    let (sys, zone) = fake_sysfs("refuse");
+    // A file elsewhere, and a zone whose energy_uj is a link to it.
+    let outside = temp("refuse-outside");
+    fs::create_dir_all(&outside).unwrap();
+    let target = outside.join("energy_uj");
+    fs::write(&target, "x").unwrap();
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+    let linked = sys.join("devices/virtual/powercap/intel-rapl/intel-rapl:1");
+    fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(&target, linked.join("energy_uj")).unwrap();
+
+    for bad in [&outside, &linked] {
+        let out = helper("powercap-grant")
+            .env("AVOWATT_SYSFS", &sys)
+            .env("AVOWATT_GROUP", my_group())
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "{bad:?} was accepted");
+        assert!(String::from_utf8_lossy(&out.stderr).contains("refusing"));
+    }
+    assert_eq!(mode(&target), 0o600, "the outside file was left alone");
+    assert_eq!(
+        mode(&zone.join("energy_uj")),
+        0o400,
+        "the real counter was left alone"
+    );
+    fs::remove_dir_all(&sys).unwrap();
+    fs::remove_dir_all(&outside).unwrap();
+}
+
+#[test]
+fn setup_access_needs_root() {
+    if Command::new("id").arg("-u").output().unwrap().stdout == b"0\n" {
+        return;
+    }
+    let out = helper("setup-access").output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("with sudo"));
+}
+
+#[test]
+fn lockin_reports_a_weak_first_stage_and_saves_nothing_imprecise() {
+    // `sleep` uses no CPU whether paused or not, so pausing it changes nothing about it, and the
+    // fake counter shows no change in power either.
+    let mut target = sleeper();
+    let dir = temp("lockin-state");
+    let o = avowatt()
+        .args([
+            "lockin",
+            "--pid",
+            &target.id().to_string(),
+            "--seconds",
+            "6",
+            "--seed",
+            "1",
+        ])
+        .env("AVOWATT_POWERCAP", fake_powercap())
+        .env("AVOWATT_STATE_DIR", &dir)
+        .output()
+        .unwrap();
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        o.status.success(),
+        "{out}{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    assert!(
+        out.contains("first stage: pausing cut the target's CPU use by 0%"),
+        "{out}"
+    );
+    assert!(out.contains("weak"), "{out}");
+    assert!(out.contains("no watts-per-CPU figure"), "{out}");
+    assert!(out.contains("Not precise enough to use"), "{out}");
+    assert!(
+        !dir.join("effects.json").exists(),
+        "an imprecise result must not be saved"
+    );
+    assert_eq!(state(target.id()), 'S');
+    target.kill().unwrap();
+    target.wait().unwrap();
+    let _ = fs::remove_dir_all(dir);
+}

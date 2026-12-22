@@ -126,6 +126,38 @@ pub fn private_bytes(proc_root: &Path, pid: u32, start_time: u64) -> Option<u64>
     parse_private_bytes(&fs::read_to_string(base.join("smaps_rollup")).ok()?)
 }
 
+fn parse_voluntary_switches(status: &str) -> Option<u64> {
+    status.lines().find_map(|l| {
+        l.strip_prefix("voluntary_ctxt_switches:")?
+            .trim()
+            .parse()
+            .ok()
+    })
+}
+
+/// Times the process's threads gave up the CPU to wait for something, summed over all threads.
+/// Each such wait ends with a wakeup, which is what costs power in a mostly idle process.
+/// One file read per thread, so take it every few seconds, not every tick.
+pub fn voluntary_switches(proc_root: &Path, pid: u32, start_time: u64) -> Option<u64> {
+    let dir = File::open(proc_root.join(pid.to_string())).ok()?;
+    let base = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd()));
+    let stat = parse_stat(&String::from_utf8_lossy(&fs::read(base.join("stat")).ok()?))?;
+    if stat.start_time != start_time {
+        return None;
+    }
+    let mut total = 0;
+    for task in fs::read_dir(base.join("task")).ok()?.flatten() {
+        // A thread can exit while we read: its count is gone, which only undercounts.
+        if let Some(n) = fs::read_to_string(task.path().join("status"))
+            .ok()
+            .and_then(|s| parse_voluntary_switches(&s))
+        {
+            total += n;
+        }
+    }
+    Some(total)
+}
+
 pub fn sample_all(proc_root: &Path) -> Vec<ProcSample> {
     let Ok(entries) = fs::read_dir(proc_root) else {
         return Vec::new();
@@ -185,6 +217,25 @@ mod tests {
         let me = sample_process(Path::new("/proc"), std::process::id()).unwrap();
         assert!(private_bytes(Path::new("/proc"), me.pid, me.start_time).is_some());
         assert!(private_bytes(Path::new("/proc"), me.pid, me.start_time + 1).is_none());
+    }
+
+    #[test]
+    fn switch_count_comes_from_the_voluntary_line_only() {
+        let s = "voluntary_ctxt_switches:\t12\nnonvoluntary_ctxt_switches:\t99\n";
+        assert_eq!(parse_voluntary_switches(s), Some(12));
+        assert_eq!(parse_voluntary_switches("Name:\tx\n"), None);
+    }
+
+    #[test]
+    fn counts_switches_across_threads_and_refuses_a_replaced_process() {
+        let me = sample_process(Path::new("/proc"), std::process::id()).unwrap();
+        let before = voluntary_switches(Path::new("/proc"), me.pid, me.start_time).unwrap();
+        for _ in 0..20 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let after = voluntary_switches(Path::new("/proc"), me.pid, me.start_time).unwrap();
+        assert!(after >= before + 15, "{before} -> {after}");
+        assert!(voluntary_switches(Path::new("/proc"), me.pid, me.start_time + 1).is_none());
     }
 
     #[test]

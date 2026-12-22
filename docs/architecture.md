@@ -2,18 +2,18 @@
 
 Rev 5 is the design to build. It merges Rev 4 with three independent research critiques. The profiler is the mandatory core. The research layer asks whether the profiler's own advice is right. §13 records what changed and what was rejected.
 
-## Implementation status (21 December 2026)
+## Implementation status (22 December 2026)
 
 What exists in the code today, against the milestones in §12. Everything else in this document is design.
 
 | Milestone | Built | Not built yet |
 |---|---|---|
-| **M0** | Python E0 pilot and suite (`experiments/m0`): gate passed for heavy targets (100% and 50% CPU), failed for light ones (20%, 5%) in 60 s. PL1 lowered to 10 W binds (settles at 9.93 W). CPU-use sweep with frequency | Literature search: the prior art in §2 is still unverified |
-| **M1a** | Process identity `(pid, start_time)` read through a dirfd; CPU, RSS and I/O collectors; missing values as `None`; USS for advice candidates | PSS, thread schedstat and perf collectors; the `.wwr` recorder; tiered sampling threads |
-| **M1b** | Package energy with wrap and reset handling; PowerLimits on both interfaces and the binding/headroom regime; exact accounting; `cputime-v1`; idle-floor calibration per power source; suspend and stalled intervals excluded; `doctor`; CLI with JSON | Domain-role graph (psys, core, uncore); sampling governor; `cycles-v1` |
-| **M2** | SIGSTOP/SIGCONT actuator through a pidfd, with ownership checks and a watchdog process (SIGKILL restore tested end to end); `avowatt verify` (switchback); `avowatt lockin` and `lockin selftest`; live TUI; advisor with share, predicted saving, verified saving, regime and task kind; restart-loop rule | `cpu.max` actuator (the dev machine doesn't delegate the cgroup `cpu` controller); lock-in first stage and F-test; frequent-wakeup rule; advisor-initiated actions |
+| **M0** | Python E0 pilot and suite (`experiments/m0`): gate passed for heavy targets (100% and 50% CPU), failed for light ones (20%, 5%) in 60 s. PL1 lowered to 10 W binds (settles at 9.93 W). CPU-use sweep with frequency | Prior art in §2: five entries checked on 22 December 2026 (see §2); the rest still unchecked |
+| **M1a** | Process identity `(pid, start_time)` read through a dirfd; CPU, RSS and I/O collectors; missing values as `None`; USS for advice candidates; thread wakeup counts (voluntary context switches summed over `task/*/status`, sampled every 5 s, not every tick) | PSS, schedstat and perf collectors; the `.wwr` recorder; tiered sampling threads |
+| **M1b** | Package energy with wrap and reset handling; PowerLimits on both interfaces and the binding/headroom regime; exact accounting; `cputime-v1`; idle-floor calibration per power source; suspend and stalled intervals excluded; `doctor`; CLI with JSON; domain-role tree (`rapl::topology` reads the zones with roles and state, shown by `doctor`, not yet used for energy) | Using psys or core energy; sampling governor; `cycles-v1` |
+| **M2** | SIGSTOP/SIGCONT actuator through a pidfd, with ownership checks and a watchdog process (SIGKILL restore tested end to end); `avowatt verify` (switchback); `avowatt lockin` and `lockin selftest`; live TUI; advisor with share, predicted saving, verified saving, regime and task kind; restart-loop rule; lock-in first stage (CPU use of the target with and without the pause, F statistic; gates only κ, the watts per target CPU, as §5.1 and §5.3 specify, never ρ); frequent-wakeup rule (heuristic, under 10% CPU, top 3 shown) | `cpu.max` actuator (the dev machine doesn't delegate the cgroup `cpu` controller); advisor-initiated actions |
 | **M3** | Nothing | Pre-registration, E1, E2 (an estimated 12 to 17 days of runs) |
-| **M4** | `.deb` with man page, binary tarball with SHA-256 sums, CI workflow | Signatures and SBOM, the RAPL `setup-access` helper, the report |
+| **M4** | `.deb` with man page, binary tarball with SHA-256 sums, CycloneDX SBOM, CI workflow, opt-in `setup-access` helper with a tested safety check, the report (`docs/report.md`), recorded demo | Signatures (cosign needs keyless signing from CI, not tried), and running the root part of `setup-access` on a real system |
 
 ---
 
@@ -75,7 +75,7 @@ A layer starts only when the previous one is tested and tagged.
 
 ## 2. Prior art
 
-*All entries are leads, verified in the M0 literature search. Nothing here is cited as fact until checked.*
+*Checked on 22 December 2026 by web search: Scaphandre (RAPL split by CPU-time share), Kepler (eBPF plus RAPL, ratio model), PowerAPI/SmartWatts (self-calibrating counter models), powertop (wakeup-based estimates, wattage only on battery), Khan et al. 2018 (RAPL against external meters). The other entries are still leads and are not cited as fact.*
 
 | Work | Relevance |
 |---|---|
