@@ -1,0 +1,34 @@
+name: release
+# Builds a release from a pushed v* tag, signs every file with a keyless Sigstore attestation
+# tied to this workflow, and publishes them. Notes come from the annotated tag's message.
+# Check a download with: gh attestation verify FILE --repo brightyorcerf/avowatt
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch the annotated tag
+        run: git fetch --force origin "refs/tags/${GITHUB_REF_NAME}:refs/tags/${GITHUB_REF_NAME}"
+      - name: Install Rust 1.100.1
+        run: rustup toolchain install 1.100.1 --profile minimal -c clippy,rustfmt && rustup default 1.100.1
+      - name: Check the tag matches the version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test "v$version" = "$GITHUB_REF_NAME"
+      - run: packaging/release.sh
+      - uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/dist/*
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git tag -l --format='%(contents)' "$GITHUB_REF_NAME" > notes.md
+          gh release create "$GITHUB_REF_NAME" target/dist/* --title "avowatt ${GITHUB_REF_NAME#v}" --notes-file notes.md

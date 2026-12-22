@@ -20,7 +20,8 @@ const TOO_LONG_S: f64 = 30.0;
 
 type Identity = (u32, u64);
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum EnergyStatus {
     Available,
     NoPermission,
@@ -28,21 +29,22 @@ pub enum EnergyStatus {
 }
 
 /// Only `Normal` intervals feed rates and energy.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Interval {
     Normal,
     Suspended,
     TooLong,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Floor {
     pub watts: f64,
     /// From `avowatt calibrate`; otherwise the lowest power seen this session.
     pub calibrated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct ProcDelta {
     pub id: Identity,
     pub comm: String,
@@ -53,7 +55,7 @@ pub struct ProcDelta {
 }
 
 /// What happened between two consecutive samples.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Tick {
     pub class: Interval,
     pub seconds: f64,
@@ -281,6 +283,11 @@ impl Sampler {
             .then(|| new.switches[&id].saturating_sub(old.switches[&id]) as f64 / span)
     }
 
+    /// Clock ticks per second, which `Tick` CPU counts are in.
+    pub fn hz(&self) -> f64 {
+        self.hz
+    }
+
     pub fn summarize<'a>(&self, ticks: impl IntoIterator<Item = &'a Tick>) -> Summary {
         let mut s = summarize(ticks, self.floor(), self.hz);
         s.pl1_w = limits::effective_pl1(&limits::read(&self.powercap_root));
@@ -457,6 +464,19 @@ pub fn sanitize(s: &str) -> String {
     s.chars()
         .map(|c| if c.is_control() || bidi(c) { '?' } else { c })
         .collect()
+}
+
+/// Summarizes ticks recorded earlier, with the floor and power limit recorded with them.
+pub fn summarize_recorded<'a>(
+    ticks: impl IntoIterator<Item = &'a Tick>,
+    floor: Option<Floor>,
+    pl1_w: Option<f64>,
+    hz: f64,
+) -> Summary {
+    let mut s = summarize(ticks, floor, hz);
+    s.pl1_w = pl1_w;
+    s.regime = limits::regime(s.mean_power_w(), s.pl1_w);
+    s
 }
 
 fn summarize<'a>(

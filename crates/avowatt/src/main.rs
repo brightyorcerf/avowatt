@@ -9,7 +9,7 @@ use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::Duration;
 
-use avowatt_core::sampler::{Sampler, Sort};
+use avowatt_core::sampler::{Sampler, Sort, sanitize};
 
 const USAGE: &str = "\
 avowatt: find which processes use the most CPU, memory, disk and energy
@@ -22,8 +22,12 @@ usage:
   avowatt verify    --pid PID [--pairs N] [--block S] [--discard S] [--seed N]
                                                           measure what pausing PID saves
   avowatt lockin    --pid PID [--seconds N] [--slot-ms N] [--seed N]
+                    (verify and lockin: --throttle PERCENT limits PID to that much of a CPU
+                    with cgroup cpu.max instead of pausing it)
   avowatt lockin    selftest                              check the method on a test load
   avowatt calibrate --idle [--seconds N]                  measure the idle power floor
+  avowatt record    DIR [--seconds N]                     save samples to a new directory
+  avowatt replay    DIR [--sort KEY] [--rows N] [--json]  the top table from a recording
   avowatt --help | --version
 
 KEY is cpu, mem, io or energy. Energy, verify, lockin and calibrate need read access to the
@@ -39,6 +43,8 @@ enum Command {
     Lockin,
     Selftest,
     Calibrate,
+    Record,
+    Replay,
     Help,
     Version,
 }
@@ -57,7 +63,10 @@ pub struct Options {
     pub discard: u64,
     pub slot_ms: u64,
     pub seed: Option<u64>,
+    /// Limit the target to this percent of one CPU instead of pausing it.
+    pub throttle: Option<u32>,
     idle: bool,
+    dir: Option<std::path::PathBuf>,
 }
 
 fn number<T: std::str::FromStr + PartialOrd>(
@@ -83,6 +92,8 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         Some("verify") => Command::Verify,
         Some("lockin") => Command::Lockin,
         Some("calibrate") => Command::Calibrate,
+        Some("record") => Command::Record,
+        Some("replay") => Command::Replay,
         Some("-h" | "--help" | "help") => Command::Help,
         Some("-V" | "--version") => Command::Version,
         Some(other) if !other.starts_with("--") => return Err(format!("unknown command: {other}")),
@@ -100,7 +111,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         seconds: match command {
             Command::Advise => 15,
             Command::Lockin => 60,
-            Command::Calibrate => 60,
+            Command::Calibrate | Command::Record => 60,
             Command::Live => 0,
             _ => 5,
         },
@@ -113,8 +124,16 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
         discard: 10,
         slot_ms: 250,
         seed: None,
+        throttle: None,
         idle: false,
+        dir: None,
     };
+    if matches!(command, Command::Record | Command::Replay) {
+        o.dir = args.next_if(|a| !a.starts_with("--")).map(Into::into);
+        if o.dir.is_none() {
+            return Err("a directory is required".into());
+        }
+    }
     if command == Command::Lockin && args.peek().map(String::as_str) == Some("selftest") {
         args.next();
         o.command = Command::Selftest;
@@ -124,9 +143,18 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             Command::Live => &["--sort", "--seconds"],
             Command::Top => &["--sort", "--seconds", "--rows", "--json"],
             Command::Advise => &["--seconds", "--finite"],
-            Command::Verify => &["--pid", "--pairs", "--block", "--discard", "--seed"],
-            Command::Lockin => &["--pid", "--seconds", "--slot-ms", "--seed"],
+            Command::Verify => &[
+                "--pid",
+                "--pairs",
+                "--block",
+                "--discard",
+                "--seed",
+                "--throttle",
+            ],
+            Command::Lockin => &["--pid", "--seconds", "--slot-ms", "--seed", "--throttle"],
             Command::Calibrate => &["--idle", "--seconds"],
+            Command::Record => &["--seconds"],
+            Command::Replay => &["--sort", "--rows", "--json"],
             Command::Doctor | Command::Selftest | Command::Help | Command::Version => &[],
         };
         if !allowed.contains(&flag.as_str()) {
@@ -155,6 +183,9 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
                     _ => return Err(format!("invalid value for --sort: {v}")),
                 }
             }
+            "--seconds" if o.command == Command::Record => {
+                o.seconds = number(&flag, v, 1, 7 * 86_400)?
+            }
             "--seconds" => o.seconds = number(&flag, v, 1, 3600)?,
             "--rows" => o.rows = number(&flag, v, 0, usize::MAX)?,
             "--finite" => o.finite.push(value),
@@ -164,6 +195,7 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
             "--discard" => o.discard = number(&flag, v, 0, 599)?,
             "--slot-ms" => o.slot_ms = number(&flag, v, 50, 5000)?,
             "--seed" => o.seed = Some(number(&flag, v, 0, u64::MAX)?),
+            "--throttle" => o.throttle = Some(number(&flag, v, 1, 99)?),
             _ => unreachable!("flag list and match agree"),
         }
     }
@@ -181,6 +213,11 @@ fn parse(args: impl IntoIterator<Item = String>) -> Result<Options, String> {
     }
 }
 
+/// The cgroup v2 mount. `AVOWATT_CGROUP` points elsewhere, for tests.
+pub fn cgroup_root() -> std::path::PathBuf {
+    std::env::var_os("AVOWATT_CGROUP").map_or_else(|| "/sys/fs/cgroup".into(), Into::into)
+}
+
 /// Where the RAPL counters live. `AVOWATT_POWERCAP` points elsewhere, for tests with a fake counter.
 pub fn powercap() -> std::path::PathBuf {
     std::env::var_os("AVOWATT_POWERCAP").map_or_else(|| "/sys/class/powercap".into(), Into::into)
@@ -192,6 +229,12 @@ fn hidden(args: &[String]) -> Option<ExitCode> {
             let pid = args.get(1)?.parse().ok()?;
             let start = args.get(2)?.parse().ok()?;
             let _ = avowatt_core::actuator::watchdog_main(Path::new("/proc"), pid, start);
+            Some(ExitCode::SUCCESS)
+        }
+        Some("__unthrottle") => {
+            let (leaf, original) = (args.get(1)?, args.get(2)?);
+            let _ =
+                avowatt_core::actuator::cgroup_watchdog_main(Path::new(leaf), Path::new(original));
             Some(ExitCode::SUCCESS)
         }
         Some("__spin") => loop {
@@ -243,6 +286,8 @@ fn main() -> ExitCode {
             snapshot(&o);
             Ok(())
         }
+        Command::Record => record(&o),
+        Command::Replay => replay(&o),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -251,6 +296,60 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn record(o: &Options) -> Result<(), String> {
+    use avowatt_core::recording::{Manifest, Writer};
+    use avowatt_core::store::PowerSource;
+    let dir = o.dir.as_deref().expect("parser requires a directory");
+    let mut sampler = Sampler::new(Path::new("/proc"), &powercap());
+    let manifest = Manifest::describe(
+        &sampler,
+        &powercap(),
+        PowerSource::detect(Path::new("/sys/class/power_supply")),
+    );
+    let mut writer = Writer::create(dir, &manifest)
+        .map_err(|e| format!("can't start a recording in {}: {e}", dir.display()))?;
+    eprintln!(
+        "Recording {}s into {} (Ctrl-C stops it early; everything up to then is kept).",
+        o.seconds,
+        dir.display()
+    );
+    if manifest.energy != avowatt_core::sampler::EnergyStatus::Available {
+        eprintln!("{}", text::energy_note(manifest.energy));
+    }
+    for _ in 0..o.seconds {
+        sleep(Duration::from_secs(1));
+        writer
+            .push(&sampler.tick())
+            .map_err(|e| format!("can't write the recording: {e}"))?;
+    }
+    eprintln!("Done. Look at it with: avowatt replay {}", dir.display());
+    Ok(())
+}
+
+fn replay(o: &Options) -> Result<(), String> {
+    let dir = o.dir.as_deref().expect("parser requires a directory");
+    let r = avowatt_core::recording::Recording::open(dir)?;
+    let m = &r.manifest;
+    eprintln!(
+        "Recording made by avowatt {} on kernel {}, {} intervals.",
+        sanitize(&m.tool_version),
+        sanitize(&m.kernel),
+        r.ticks.len()
+    );
+    let mut summary = r.summarize();
+    summary.collapse_kernel_threads();
+    summary.sort(o.sort);
+    print!(
+        "{}",
+        if o.json {
+            text::json(&summary, m.energy, o.rows)
+        } else {
+            text::table(&summary, m.energy, o.rows)
+        }
+    );
+    Ok(())
 }
 
 fn snapshot(o: &Options) {
@@ -319,9 +418,24 @@ mod tests {
             "defaults from the design"
         );
         assert_eq!(p("lockin --pid 3").unwrap().seconds, 60);
+        assert_eq!(p("lockin --pid 3").unwrap().throttle, None);
+        assert_eq!(
+            p("verify --pid 3 --throttle 50").unwrap().throttle,
+            Some(50)
+        );
         assert_eq!(p("lockin selftest").unwrap().command, Command::Selftest);
         assert_eq!(p("calibrate --idle").unwrap().command, Command::Calibrate);
         assert_eq!(p("doctor").unwrap().command, Command::Doctor);
+        let o = p("record run1 --seconds 86400").unwrap();
+        assert_eq!(
+            (o.command, o.dir.as_deref(), o.seconds),
+            (Command::Record, Some(Path::new("run1")), 86_400)
+        );
+        let o = p("replay run1 --sort energy --json").unwrap();
+        assert_eq!(
+            (o.command, o.sort, o.json),
+            (Command::Replay, Sort::Energy, true)
+        );
     }
 
     #[test]
@@ -342,6 +456,13 @@ mod tests {
             "doctor --json",
             "verify --pid 5 --pairs 1",
             "lockin selftest --pid 3",
+            "lockin --pid 3 --throttle 0",
+            "lockin --pid 3 --throttle 100",
+            "top --throttle 50",
+            "record",
+            "record --seconds 5",
+            "replay run1 --seconds 5",
+            "top --seconds 86400",
         ] {
             assert!(p(bad).is_err(), "{bad}");
         }

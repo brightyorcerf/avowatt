@@ -77,10 +77,14 @@ fn age(seconds: u64) -> String {
 fn interval(e: &Effect) -> String {
     let x = e.estimate;
     format!(
-        "{:.2} W (95% interval {:.2} to {:.2}), measured {} on a process with this name",
+        "{:.2} W (95% interval {:.2} to {:.2}) by {}, measured {} on a process with this name",
         x.saving_w,
         x.lo_w,
         x.hi_w,
+        match e.action.as_str() {
+            "pause" => "pausing it",
+            other => other,
+        },
         age(crate::store::now().saturating_sub(e.measured_at))
     )
 }

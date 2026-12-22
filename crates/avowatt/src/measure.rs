@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
-use avowatt_core::actuator::{self, Pause, Refusal, Target};
+use avowatt_core::actuator::{self, Pause, Refusal, Target, Throttle};
 use avowatt_core::experiment::{self, LockIn, PackageMeter, Placebo};
 use avowatt_core::limits;
 use avowatt_core::rapl;
@@ -54,6 +54,74 @@ fn open_target(pid: u32) -> Result<Target, String> {
         .map_err(|r| format!("won't act on pid {pid}: {r}"))
 }
 
+/// What verify and lockin do to the target: pause it, or limit its CPU with `cpu.max`.
+enum Act {
+    Pause(Pause),
+    Throttle(Throttle),
+}
+
+impl experiment::Action for Act {
+    fn set(&mut self, applied: bool) -> io::Result<()> {
+        match self {
+            Act::Pause(p) => p.set(applied),
+            Act::Throttle(t) => t.set(applied),
+        }
+    }
+
+    fn cpu_seconds(&mut self) -> Option<f64> {
+        match self {
+            Act::Pause(p) => p.cpu_seconds(),
+            Act::Throttle(t) => t.cpu_seconds(),
+        }
+    }
+}
+
+struct How {
+    act: Act,
+    /// "pausing", or "limiting it to 50% of a CPU".
+    verb: String,
+    /// How the result is filed, so pause and limit results are kept apart.
+    key: String,
+}
+
+fn how(target: Target, o: &Options) -> Result<How, String> {
+    match o.throttle {
+        None => Ok(How {
+            act: Act::Pause(
+                Pause::new(target, &actuator::self_watchdog())
+                    .map_err(|e| format!("can't start the watchdog: {e}"))?,
+            ),
+            verb: "pausing".into(),
+            key: "pause".into(),
+        }),
+        Some(percent) => {
+            if sys::effective_uid() != 0 {
+                return Err("--throttle moves the process into a cgroup of its own, which needs root: run with sudo".into());
+            }
+            let t = Throttle::new(
+                target,
+                &crate::cgroup_root(),
+                percent,
+                &actuator::self_cgroup_watchdog(),
+            )
+            .map_err(|e| format!("can't limit the process with cgroup cpu.max: {e}"))?;
+            Ok(How {
+                act: Act::Throttle(t),
+                verb: format!("limiting it to {percent}% of a CPU"),
+                key: format!("limit to {percent}% of a CPU"),
+            })
+        }
+    }
+}
+
+/// "pausing sh (pid 7)" or "limiting sh (pid 7) to 50% of a CPU".
+fn acting_on(o: &Options, who: &str) -> String {
+    match o.throttle {
+        None => format!("pausing {who}"),
+        Some(p) => format!("limiting {who} to {p}% of a CPU"),
+    }
+}
+
 fn seed(o: &Options) -> u64 {
     o.seed
         .unwrap_or_else(|| store::now() ^ u64::from(std::process::id()) << 32)
@@ -66,11 +134,11 @@ pub fn describe(e: &Estimate) -> String {
     )
 }
 
-fn save(name: &str, method: Method, estimate: Estimate) {
+fn save(name: &str, method: Method, action: &str, estimate: Estimate) {
     let effect = Effect {
         name: name.to_string(),
         method,
-        action: "pause".into(),
+        action: action.into(),
         estimate,
         power_source: PowerSource::detect(Path::new("/sys/class/power_supply")),
         measured_at: store::now(),
@@ -104,13 +172,15 @@ pub fn verify(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let minutes = (o.pairs as u64 * 2 * o.block) as f64 / 60.0;
+    let mut how = how(target, o)?;
     eprintln!(
-        "Pausing {name} (pid {pid}) in {} random pairs of {}s blocks with and without the pause, about {minutes:.0} min.\n\
-         The first {}s of every block are discarded. It is resumed at the end, or if avowatt stops.",
-        o.pairs, o.block, o.discard
+        "Measuring {} in {} random pairs of {}s blocks with and without it, about {minutes:.0} min.\n\
+         The first {}s of every block are discarded. It is undone at the end, or if avowatt stops.",
+        acting_on(o, &format!("{name} (pid {pid})")),
+        o.pairs,
+        o.block,
+        o.discard
     );
-    let mut pause = Pause::new(target, &actuator::self_watchdog())
-        .map_err(|e| format!("can't start the watchdog: {e}"))?;
     let seed = seed(o);
     let mut board = Board::new();
     let mut view = |pairs: &[(f64, f64)], total: usize| {
@@ -124,39 +194,49 @@ pub fn verify(o: &Options) -> Result<(), String> {
     view(&[], o.pairs);
     let result = experiment::switchback(
         &mut meter,
-        &mut pause,
+        &mut how.act,
         o.pairs,
         Duration::from_secs(o.block),
         Duration::from_secs(o.discard),
         seed,
         &mut view,
     );
-    drop(pause);
+    let How { act, verb, key } = how;
+    drop(act);
     let r =
         result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
     let e = r.estimate.ok_or("not enough data")?;
     let off: f64 = r.pairs.iter().map(|p| p.0).sum::<f64>() / r.pairs.len() as f64;
-    println!("\navowatt verify: pausing {name} (pid {pid})");
+    println!(
+        "\navowatt verify: {}",
+        acting_on(o, &format!("{name} (pid {pid})"))
+    );
     println!("Change in CPU package power: saving {}", describe(&e));
     println!(
         "{}",
         if e.lo_w > 0.0 {
-            "Pausing it lowered package power."
+            format!("{} lowered package power.", capital(&verb))
         } else if e.hi_w < 0.0 {
-            "Pausing it raised package power."
+            format!("{} raised package power.", capital(&verb))
         } else {
-            "No change detected: the interval includes zero."
+            "No change detected: the interval includes zero.".into()
         }
     );
     println!("{}", regime_note(off));
     println!(
         "Measured: package power from RAPL. Holds for this machine and this moment's workload."
     );
-    save(&raw_name, Method::Verify, e);
+    save(&raw_name, Method::Verify, &key, e);
     Ok(())
 }
 
-fn print_lockin(label: &str, r: &LockIn) {
+fn capital(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map_or_else(String::new, |f| f.to_uppercase().chain(c).collect())
+}
+
+fn print_lockin(label: &str, verb: &str, r: &LockIn) {
     match r.estimate {
         Some(e) => println!("{label}: saving {}", describe(&e)),
         None => println!("{label}: not enough steady slots"),
@@ -168,7 +248,7 @@ fn print_lockin(label: &str, r: &LockIn) {
             "very large".into()
         };
         println!(
-            "  first stage: pausing cut the target's CPU use by {:.0}% of one CPU (F = {big}, {})",
+            "  first stage: {verb} cut the target's CPU use by {:.0}% of one CPU (F = {big}, {})",
             f.cpu_drop * 100.0,
             if f.strong() { "strong" } else { "weak" }
         );
@@ -189,34 +269,60 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let slots = (o.seconds * 1000 / o.slot_ms) as usize;
+    let mut how = how(target, o)?;
     eprintln!(
-        "Pausing {name} (pid {pid}) in a random pattern of {}ms slots for {}s.",
-        o.slot_ms, o.seconds
+        "{} in a random pattern of {}ms slots for {}s.",
+        capital(&acting_on(o, &format!("{name} (pid {pid})"))),
+        o.slot_ms,
+        o.seconds
     );
-    let mut pause = Pause::new(target, &actuator::self_watchdog())
-        .map_err(|e| format!("can't start the watchdog: {e}"))?;
     let seed = seed(o);
     let result = experiment::lockin(
         &mut meter,
-        &mut pause,
+        &mut how.act,
         slots,
         Duration::from_millis(o.slot_ms),
         SETTLE,
         seed,
         &mut lockin_view(&name, slots, o.slot_ms, seed),
     );
-    drop(pause);
+    let How { act, verb, key } = how;
+    drop(act);
     let r =
         result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
-    println!("\navowatt lockin: {name} (pid {pid})");
-    print_lockin("Predicted change in package power", &r);
-    if r.usable() {
+    println!(
+        "\navowatt lockin: {}",
+        acting_on(o, &format!("{name} (pid {pid})"))
+    );
+    print_lockin("Predicted change in package power", &verb, &r);
+    let running: Vec<f64> = r
+        .codes
+        .iter()
+        .zip(&r.powers)
+        .filter(|(on, _)| !**on)
+        .map(|(_, w)| *w)
+        .collect();
+    let mean = (!running.is_empty()).then(|| running.iter().sum::<f64>() / running.len() as f64);
+    let pl1 = limits::effective_pl1(&limits::read(&crate::powercap()));
+    if limits::regime(mean, pl1) == limits::Regime::Binding {
+        // Pilot, 22 December 2026: at the limit, lock-in predicted 1.43 W for pausing a busy
+        // loop and switchback measured -0.05 W. Quarter-second slots are faster than the power
+        // controller, which hands the freed budget to other processes over seconds.
         println!(
-            "Precise enough to use as a prediction. Confirm with: sudo avowatt verify --pid {pid}"
+            "Not used: the CPU was at its power limit, where other programs take up the power this \
+             frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid {pid}"
+        );
+    } else if r.usable() {
+        let flag = o
+            .throttle
+            .map_or_else(String::new, |p| format!(" --throttle {p}"));
+        println!(
+            "Precise enough to use as a prediction. Confirm with: sudo avowatt verify --pid {pid}{flag}"
         );
         save(
             &raw_name,
             Method::Lockin,
+            &key,
             r.estimate.expect("usable implies an estimate"),
         );
     } else {
@@ -298,8 +404,8 @@ pub fn selftest() -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
     drop(spinner);
-    print_lockin("real", &real);
-    print_lockin("placebo", &placebo);
+    print_lockin("real", "pausing", &real);
+    print_lockin("placebo", "pausing", &placebo);
     let real_ok = real
         .estimate
         .is_some_and(|e| e.saving_w > 0.0 && e.resolved(SELFTEST_MAX_RATIO))

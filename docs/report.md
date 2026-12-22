@@ -87,6 +87,12 @@ To measure an action, avowatt pauses a process with SIGSTOP and resumes it with 
 - Only your own processes can be paused. Never avowatt itself, its parents (your shell and terminal), kernel threads, or a list of desktop and system processes.
 - A separate watchdog process waits next to the target and resumes it as soon as avowatt disappears, even after `kill -9`. A test does exactly that and checks the target keeps running.
 
+### 3.5 Limiting instead of pausing
+
+Pausing is all or nothing. The second action, `--throttle PERCENT`, limits a process to a share of one CPU with the kernel's cgroup v2 `cpu.max` controller, which is closer to what a user would actually do to a background job. avowatt moves the process into a cgroup of its own (`/sys/fs/cgroup/avowatt/<pid>-<start time>`) and switches its limit on and off in the same random patterns as pausing. The period is 10 ms, so every quarter-second slot spans many periods; with the kernel's default 100 ms period, slots and periods would line up and create artifacts.
+
+Moving a process between cgroups needs root, so this action does too. The safety story is the same as for pausing: a watchdog started before the move lifts the limit and moves the process back if avowatt dies. If the original cgroup has gone in the meantime, it tries the nearest parent, but never the root cgroup, where the process would escape its session. Tested as root on the development laptop: a busy loop limited to 20% used about 20% of a CPU, and after `kill -9` of avowatt mid-run the loop was back in its terminal's cgroup with no cgroup left behind.
+
 ## 4. Measuring what an action saves
 
 ### 4.1 Switchback (`verify`)
@@ -121,6 +127,7 @@ All measurements are from one laptop (Intel Core i7-1165G7, Linux 5.15), 21 to 2
 |---|---|
 | Lock-in self-test, busy loop paused (21 December) | real: 11.85 W saved (95% interval 11.66 to 12.05). placebo: 0.01 W (-0.09 to 0.11). Both pass |
 | Lock-in self-test with the first-stage check (22 December, other programs using 41% of a CPU) | real: 10.50 W (10.32 to 10.73), pausing cut the loop's CPU use by 100% of one CPU (F about 220,000). placebo: 0.07 W (-0.24 to 0.33). Both pass |
+| `lockin --throttle 50` on a busy loop, 30 s | limiting cut the loop's CPU use by 49% of one CPU (F about 10,000); predicted saving 4.72 W (2.09 to 7.26), too wide to use from a 30 s run |
 | `verify` on a busy Python loop, 6 pairs | 13.21 W (12.98 to 13.43), consistent with the earlier pilot's 13.3 W |
 | `verify` in the recorded demo, 5 pairs of 8 s | 7.82 W (5.59 to 9.96). Short blocks give a wider interval, as expected |
 | Energy rows against the measured total | differ by 2e-15 J |
@@ -150,7 +157,20 @@ Going from 41% to 51% of a CPU raised the saving about 17 times, where splitting
 
 That is about 6.5 W per CPU at 3 GHz, at every load. So splitting by CPU time is right at one frequency and wrong across frequencies: a process that pushes the CPU into a higher speed is charged the same per CPU-second as one that doesn't, though it causes far more power. This is the main finding, and it is a direct reason to measure instead of trusting a share.
 
-### 5.3 Other observations
+### 5.3 Pilot: does lock-in predict what verify measures?
+
+The design treats lock-in only as a fast predictor, to be checked against switchback (experiment E2). A first, small version of that check ran on 22 December, on one busy loop, while a browser kept the laptop at its power limit (14.94 W against a 15 W limit):
+
+| Action | Lock-in prediction, 60 s | Switchback outcome, 6 pairs of 20 s |
+|---|---:|---:|
+| Pause | 1.43 W (0.67 to 1.87), first stage strong | -0.05 W (-0.06 to -0.04) |
+| Limit to 50% of a CPU | 0.17 W (-0.19 to 0.40), first stage strong | 0.01 W (-0.01 to 0.03) |
+
+At the limit, pausing saved nothing: the browser took the freed power budget, which is the displacement effect hypothesis H1 is about. Lock-in still saw a saving, because its quarter-second slots are faster than the chip's power controller, which hands the budget to other programs over a few seconds. So at a binding limit lock-in over-predicted. Since this run, `avowatt lockin` refuses to save a prediction made at the power limit and points to `verify` instead.
+
+This is one run on one machine, so it is a reason for the rule, not proof of a general law. Both actions changed the loop's own CPU use as intended (by 100% and 49% of a CPU), so the gap is in power, not in the action.
+
+### 5.4 Other observations
 
 - Savings below about 0.2 W could not be resolved in a one-minute run.
 - Under full load the laptop reached 92 C before reaching its 19 W limit.
@@ -161,37 +181,37 @@ That is about 6.5 W per CPU at 3 GHz, at every load. So splitting by CPU time is
 
 ### 6.1 Testing
 
-87 automated tests pass (60 in the library, 14 in the program, 13 end-to-end against the real binary), and formatting and lint checks are clean. They include:
+93 automated tests pass (64 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
 
 - parsers fed hostile input (process names with brackets and spaces, truncated files);
 - the statistics, checked against effects planted in a simulated world, with a placebo that must find nothing;
 - the safety properties: refusing PID 1, the tool itself and other users' processes; resuming the target after `kill -9` of avowatt;
 - a fake energy counter (via `AVOWATT_POWERCAP`), so whole commands run in CI without hardware;
 - the screens, rendered into a test terminal at several sizes, including tiny ones;
-- the packaging helper scripts, against a fake `/sys` tree, including a case where they must refuse to touch a file outside the powercap tree.
+- the packaging helper scripts, against a fake `/sys` tree, including a case where they must refuse to touch a file outside the powercap tree;
+- recording a run and replaying it to the same table, and refusing a recording in an unknown format.
 
 CI runs formatting, lint, the tests and the `.deb` build on every push.
 
 ### 6.2 Packaging and distribution
 
-Releases at https://github.com/brightyorcerf/avowatt/releases contain a `.deb` (with a man page), a tarball, a SHA-256 checksum file and a CycloneDX software bill of materials listing the 78 crates that go into the binary. `packaging/release.sh` runs all checks and builds everything in one command. A recorded demo (`demo/demo.sh`, `docs/demo.gif`) shows the tool end to end.
+Releases at https://github.com/brightyorcerf/avowatt/releases contain a `.deb` (with a man page), a tarball, a SHA-256 checksum file and a CycloneDX software bill of materials listing the 78 crates that go into the binary. `packaging/release.sh` runs all checks and builds everything in one command. From 0.4.0, releases are built by GitHub Actions from a version tag, and every file carries a keyless Sigstore build attestation, so anyone can check that a download came from that build with `gh attestation verify FILE --repo brightyorcerf/avowatt`. `avowatt record` saves a run to a folder (a manifest plus one JSON line per second) and `avowatt replay` turns it back into the table, so results can be shared and looked at later. A recorded demo (`demo/demo.sh`, `docs/demo.gif`) shows the tool end to end.
 
 ### 6.3 Privilege
 
-The main program has no special capabilities. Energy needs read access to the RAPL files, which is root-only. The package ships `/usr/libexec/avowatt/setup-access`, an opt-in helper that creates a group, makes the counters readable by it through a udev rule, and can be undone with `--remove`. It is off by default because of the Platypus risk, and the helper says so when it runs. Its safety check (it only changes files that really are powercap energy counters) is tested. The root part of the helper (creating the group, installing the rule) has not been run on a real system yet.
+The main program has no special capabilities. Energy needs read access to the RAPL files, which is root-only. The package ships `/usr/libexec/avowatt/setup-access`, an opt-in helper that creates a group, makes the counters readable by it through a udev rule, and can be undone with `--remove`. It is off by default because of the Platypus risk, and the helper says so when it runs. Its safety check (it only changes files that really are powercap energy counters) is tested. The whole helper was also run as root on the development laptop: the counter went from `400 root:root` to `440 root:avowatt` and the user read energy without sudo; after locking the counter again and replaying the udev "add" event (what happens at boot) access came back; and `--remove` restored `400 root:root` and deleted the rule.
 
 ## 7. Limits and honesty
 
 - One laptop, synthetic loads, and one run per setting. Nothing here shows how the numbers look on other machines.
 - The intervals come from a bootstrap inside a single run. They do not cover differences between runs.
-- Pausing is the only action avowatt can measure. Lowering a process's CPU quota with cgroups was designed, but the development machine does not delegate the CPU controller to users, so it could not be built or tested.
+- Limiting with `cpu.max` needs root, and while limited the process sits outside its session's cgroup, so that cgroup's memory and other limits don't apply to it for the length of the measurement.
 - Wakeup advice is a heuristic. Pausing a process does not reveal what its wakeups cost.
 - The pre-registered hypotheses in `docs/architecture.md` (that under a binding power limit throttling saves less than 5% of power and of energy, and that measured advice beats top-CPU advice) have not been tested. The designed experiments need about two weeks of machine time. What exists is the tool that would run them and the feasibility results above.
-- Release files are checksummed but not cryptographically signed.
 
 ## 8. Future work
 
-The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, a cgroup-based actuator, a recorder and replay format for runs, a perf-counter-based attribution, signed releases, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
+The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone where a machine enables it, a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
 
 ## References
 

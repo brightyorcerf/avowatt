@@ -39,6 +39,16 @@ impl Action for crate::actuator::Pause {
     }
 }
 
+impl Action for crate::actuator::Throttle {
+    fn set(&mut self, applied: bool) -> io::Result<()> {
+        crate::actuator::Throttle::set(self, applied)
+    }
+
+    fn cpu_seconds(&mut self) -> Option<f64> {
+        crate::actuator::Throttle::cpu_seconds(self)
+    }
+}
+
 /// Generates the same codes but never acts: its result should cover zero.
 pub struct Placebo;
 
