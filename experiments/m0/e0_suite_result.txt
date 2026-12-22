@@ -1,0 +1,27 @@
+# 2026-12-20 23:50:08
+duty= 50% slot=250ms REAL    rho=+6.904 W  CI [+6.504, +7.198]  half/rho=5%  mean=6.01 W
+duty= 50% slot=500ms REAL    rho=+7.348 W  CI [+7.043, +7.625]  half/rho=4%  mean=6.13 W
+duty= 50% slot=250ms PLACEBO rho=+0.062 W  CI [-0.422, +0.472]  half/rho=-  mean=10.59 W
+duty= 20% slot=250ms REAL    rho=+0.338 W  CI [+0.017, +0.600]  half/rho=86%  mean=3.03 W
+duty= 20% slot=500ms REAL    rho=+0.152 W  CI [-0.141, +0.479]  half/rho=204%  mean=3.08 W
+duty= 20% slot=250ms PLACEBO rho=+0.748 W  CI [-0.806, +3.108]  half/rho=-  mean=4.48 W
+duty=  5% slot=250ms REAL    rho=+0.725 W  CI [-0.585, +1.825]  half/rho=166%  mean=10.31 W
+duty=  5% slot=500ms REAL    rho=-1.546 W  CI [-6.259, +2.308]  half/rho=277%  mean=10.69 W
+duty=  5% slot=250ms PLACEBO rho=-0.437 W  CI [-1.096, +0.475]  half/rho=-  mean=5.74 W
+# all-core load: package power every 10 s
+t=  10s   15.67 W
+t=  20s   16.31 W
+t=  30s   16.46 W
+t=  40s   16.66 W
+t=  50s   16.65 W
+t=  60s   16.69 W
+t=  70s   16.80 W
+t=  80s   16.83 W
+t=  90s   16.82 W
+t= 100s   16.74 W
+t= 110s   16.74 W
+t= 120s   17.00 W
+# 2026-12-21 00:33:53 ac=0 load=5.07 args=['--weak']
+duty= 20% slot=250ms REAL    rho=+0.196 W  CI [-0.078, +0.464]  half/rho=139%  mean=1.56 W
+duty=  5% slot=250ms REAL    rho=+0.038 W  CI [-0.078, +0.186]  half/rho=347%  mean=1.39 W
+duty= 20% slot=250ms PLACEBO rho=+0.426 W  CI [-1.633, +2.421]  half/rho=-  mean=3.38 W

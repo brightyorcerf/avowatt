@@ -4,7 +4,12 @@ A Linux profiler that finds which processes use the most CPU, memory, I/O and en
 
 > **When a profiler tells you which process to stop, is it right?** On a power-limited laptop, stopping the top CPU consumer may save almost nothing: co-runners turbo into the freed power budget, and throttled jobs just finish later. avowatt measures what each action actually saves by randomized intervention.
 
-**Status:** design phase. See [docs/architecture.md](docs/architecture.md).
+**Status:** early prototype. `top` and `advise` work; the live view, packaging and interventions are not built yet. See [docs/architecture.md](docs/architecture.md).
+
+```
+cargo run -- top --sort cpu      # or mem, io, energy (energy needs root)
+cargo run -- advise
+```
 
 ## Core
 
