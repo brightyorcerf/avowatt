@@ -63,6 +63,21 @@ At a fixed 3 GHz, every unit of CPU costs the same 6.5 W per full core, and the 
 
 This is one machine, one kind of test program, and one run per setting, so treat it as a strong hint rather than a law. The full method, the raw data, and the caveats are in [docs/energy-methodology.md](docs/energy-methodology.md).
 
+### Pausing a process can save nothing at all
+
+The second surprise came from running two busy programs at once. I paused one of them and measured what that saved, once with the power limit set high (28 W) and once set low (10 W):
+
+| Power limit | Lock-in predicted | Verify measured |
+|---|---:|---:|
+| 28 W, plenty of room | 1.73 W | 0.22 W, could be zero |
+| 10 W, tight | 0.94 W | -0.01 W |
+
+Pausing it saved basically nothing, both times. The other program sped up into the freed budget, like cars filling a lane the moment it opens. I expected that at the tight limit. I did not expect it at 28 W, where the chip was drawing about 18 W and the limit wasn't even close. My guess is that heat or the turbo limits were the real ceiling, but I didn't record temperature or clock speed, so for now it's an open question.
+
+The fast method, lock-in, missed it completely and predicted a saving every time. Its quarter-second rhythm is quicker than the chip's power management, so it sees the saving in the instant before the other program grabs it. That's why avowatt now warns that lock-in predictions can be too optimistic, and refuses to save one taken at the power limit. Verify, with its slower 20-second blocks, sees what actually lasts.
+
+One run each, on one laptop, with a browser open in the background. The script is `experiments/m1/displacement.sh` if you want to try it on yours.
+
 ## Fun facts I picked up along the way
 
 - Your CPU keeps a running energy total in microjoules, and the counter wraps around. On my laptop it rolls over after about 262,000 joules, which is every few hours under load. avowatt handles the wrap, and it also notices when the machine was suspended, so a nap doesn't look like a 2,000-watt spike.
@@ -100,14 +115,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.4.0_amd64.deb
+sudo apt install ./avowatt_0.4.1_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.4.0_amd64.deb
+sudo apt install ./target/avowatt_0.4.1_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
@@ -151,13 +166,13 @@ make lint      # rustfmt and clippy
 make release   # .deb, tarball, a software bill of materials, and SHA256SUMS in target/dist
 ```
 
-Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.0_amd64.deb --repo brightyorcerf/avowatt`.
+Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.1_amd64.deb --repo brightyorcerf/avowatt`.
 
 The full write-up, with the method, the results and what I did not manage to test, is in [docs/report.md](docs/report.md).
 
 ## Where this is going
 
-The next question is the one I find most interesting. When another busy program is running, pausing one process might save almost nothing, because the other one speeds up into the freed budget, like cars filling a lane the moment it opens. A first small run (`experiments/m1`) saw exactly that: with a second busy loop running, pausing the first saved about 0 W, both at a 10 W power limit and, more surprisingly, at 28 W, where the limit wasn't even close. The fast lock-in method missed it and predicted a saving every time, which is why avowatt now tells you to confirm its predictions with `verify`. Testing this properly takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
+The next question is the one I find most interesting: when does stopping a process actually save energy, and when does something else just eat the savings? The small run above says "often not", but one run proves little. Answering it properly means repeating each setting many times, recording temperature and clock speed, and comparing against the "kill the top CPU process" advice every other tool gives. That takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
 
 ## License
 
