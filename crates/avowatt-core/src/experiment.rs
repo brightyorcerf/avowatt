@@ -136,7 +136,7 @@ pub fn lockin(
     slot: Duration,
     settle: Duration,
     seed: u64,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut dyn FnMut(&[bool], &[f64]),
 ) -> io::Result<LockIn> {
     let codes = stats::prbs(slots, seed);
     let powers = guarded(action, |action| {
@@ -146,7 +146,7 @@ pub fn lockin(
         for (i, &code) in codes.iter().enumerate() {
             action.set(code)?;
             powers.push(mean_power(meter, slot)?);
-            progress(i + 1, slots);
+            progress(&codes[..=i], &powers);
         }
         Ok(powers)
     })?;
@@ -158,6 +158,9 @@ pub fn lockin(
         estimate,
     })
 }
+
+/// Mean power without and with the action over one pair of blocks.
+pub type Pair = (f64, f64);
 
 #[derive(Debug, Clone)]
 pub struct Switchback {
@@ -175,13 +178,13 @@ pub fn switchback(
     block: Duration,
     discard: Duration,
     seed: u64,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut dyn FnMut(&[Pair], usize),
 ) -> io::Result<Switchback> {
     assert!(discard < block, "discard must be shorter than the block");
     let mut rng = Rng::new(seed);
     let results = guarded(action, |action| {
         let mut results = Vec::with_capacity(pairs);
-        for i in 0..pairs {
+        for _ in 0..pairs {
             let mut powers = [0.0; 2];
             let order = if rng.coin() {
                 [false, true]
@@ -194,7 +197,7 @@ pub fn switchback(
                 powers[applied as usize] = mean_power(meter, block - discard)?;
             }
             results.push((powers[0], powers[1]));
-            progress(i + 1, pairs);
+            progress(&results, pairs);
         }
         Ok(results)
     })?;
@@ -225,12 +228,12 @@ impl Calibration {
 pub fn calibrate(
     meter: &mut dyn Meter,
     seconds: usize,
-    progress: &mut dyn FnMut(usize, usize),
+    progress: &mut dyn FnMut(&[f64], usize),
 ) -> io::Result<Calibration> {
     let mut watts = Vec::with_capacity(seconds);
-    for i in 0..seconds {
+    for _ in 0..seconds {
         watts.push(mean_power(meter, Duration::from_secs(1))?);
-        progress(i + 1, seconds);
+        progress(&watts, seconds);
     }
     Ok(calibration_from(watts))
 }
@@ -312,7 +315,7 @@ mod tests {
             Duration::from_millis(8),
             Duration::ZERO,
             1,
-            &mut |d, _| seen = d,
+            &mut |_, p| seen = p.len(),
         )
         .unwrap();
         let e = r.estimate.unwrap();
