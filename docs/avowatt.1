@@ -60,8 +60,10 @@ A process using under 10% of a CPU that wakes up 100 or more times a second is a
 worst), as a heuristic: avowatt cannot measure what the wakeups cost.
 .TP
 .B doctor
-Show what this machine and user can measure: energy access, power limits, power source, I/O
-visibility, pidfd support.
+Show what this machine and user can measure: energy access, the RAPL zones, power limits, power
+source, I/O visibility, pidfd support. With read access it also reads the platform (psys) counter
+against the package for a second: a platform reading below the package can't be real, and is
+reported as such.
 .TP
 .B verify
 Switchback test: alternate blocks with and without pausing \fIPID\fR, in random order within each

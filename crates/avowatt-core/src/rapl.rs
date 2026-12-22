@@ -30,8 +30,9 @@ pub fn wrap_delta(before: u64, after: u64, max_range: u64) -> u64 {
     }
 }
 
-/// Package zones from `intel-rapl` only: the mmio interface reports the same energy again.
-pub fn packages(powercap_root: &Path) -> Vec<Domain> {
+/// Top-level zones from `intel-rapl` only (the mmio interface reports the same energy again)
+/// whose name passes `wanted`.
+fn top_level(powercap_root: &Path, wanted: impl Fn(&str) -> bool) -> Vec<Domain> {
     let Ok(entries) = fs::read_dir(powercap_root) else {
         return Vec::new();
     };
@@ -46,7 +47,7 @@ pub fn packages(powercap_root: &Path) -> Vec<Domain> {
                 .ok()?
                 .trim()
                 .to_string();
-            if !name.starts_with("package") {
+            if !wanted(&name) {
                 return None;
             }
             let max = fs::read_to_string(path.join("max_energy_range_uj")).ok()?;
@@ -57,6 +58,22 @@ pub fn packages(powercap_root: &Path) -> Vec<Domain> {
             })
         })
         .collect()
+}
+
+pub fn packages(powercap_root: &Path) -> Vec<Domain> {
+    top_level(powercap_root, |n| n.starts_with("package"))
+}
+
+/// The platform (psys) zone, if the machine has one.
+pub fn platform(powercap_root: &Path) -> Option<Domain> {
+    top_level(powercap_root, |n| n == "psys").into_iter().next()
+}
+
+/// The platform zone covers the whole system, packages included, so it can't read lower than
+/// they do. Some firmware exposes the counter without feeding it real data; this catches that.
+/// A small margin allows for the two counters updating at slightly different moments.
+pub fn platform_plausible(platform_w: f64, packages_w: f64) -> bool {
+    platform_w >= packages_w * 0.9
 }
 
 /// What a RAPL domain covers. Package is what avowatt measures; the others are for context.
@@ -106,6 +123,7 @@ pub struct Zone {
     pub role: Role,
     /// 0 for a top-level zone, 1 for a zone inside it.
     pub depth: usize,
+    /// Whether the zone's power limit is enforced. Says nothing about its energy counter.
     pub enabled: Option<bool>,
     /// Whether this user can read its energy counter.
     pub readable: bool,
@@ -194,8 +212,29 @@ mod tests {
         assert_eq!(tree[0].enabled, Some(true));
         assert_eq!(tree[1].enabled, Some(false));
         assert!(tree[0].readable);
+
+        for id in ["0", "1"] {
+            fs::write(
+                root.join(format!("intel-rapl:{id}/max_energy_range_uj")),
+                "100\n",
+            )
+            .unwrap();
+        }
+        assert_eq!(platform(&root).unwrap().name, "psys");
+        assert_eq!(packages(&root).len(), 1, "psys is not a package");
         fs::remove_dir_all(&root).unwrap();
         assert!(topology(&root).is_empty());
+    }
+
+    #[test]
+    fn platform_power_below_the_package_is_not_real() {
+        // Measured on the development laptop: psys 0.44 W while the package drew 14.77 W.
+        assert!(!platform_plausible(0.44, 14.77));
+        assert!(platform_plausible(21.0, 14.77));
+        assert!(
+            platform_plausible(14.0, 14.77),
+            "counters update at different moments"
+        );
     }
 
     #[test]

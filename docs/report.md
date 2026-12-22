@@ -176,12 +176,13 @@ This is one run on one machine, so it is a reason for the rule, not proof of a g
 - Under full load the laptop reached 92 C before reaching its 19 W limit.
 - The firmware changed the power limit on its own (19 W on battery, 15 W a few minutes later on mains), so avowatt reads the limit again for every summary.
 - With the limit set to 10 W, power settled at 9.93 W, so the power-limit experiments in the design are possible.
+- The platform (psys) energy counter, which should cover the whole laptop and so read more than the CPU package, read 0.44 W while the package drew 14.77 W, and barely moved under extra load. The firmware exposes the counter without feeding it real data. The zone shows as "disabled", but that flag only says its power limit is not enforced; switching it on would cap the laptop's power, not fix the counter. `avowatt doctor` now compares the two counters for a second and reports a platform reading lower than the package as not real.
 
 ## 6. Testing, packaging, distribution
 
 ### 6.1 Testing
 
-93 automated tests pass (64 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
+94 automated tests pass (65 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
 
 - parsers fed hostile input (process names with brackets and spaces, truncated files);
 - the statistics, checked against effects planted in a simulated world, with a placebo that must find nothing;
@@ -211,7 +212,7 @@ The main program has no special capabilities. Energy needs read access to the RA
 
 ## 8. Future work
 
-The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone where a machine enables it, a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
+The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone on machines whose firmware feeds it (`doctor` tells which), a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
 
 ## References
 
