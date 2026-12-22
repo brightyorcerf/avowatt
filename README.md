@@ -98,14 +98,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.2.0_amd64.deb
+sudo apt install ./avowatt_0.3.0_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.2.0_amd64.deb
+sudo apt install ./target/avowatt_0.3.0_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
