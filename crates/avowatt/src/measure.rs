@@ -35,12 +35,12 @@ fn meter() -> Result<PackageMeter, String> {
 }
 
 /// Draws the lock-in picture as slots arrive, or logs progress when not on a terminal.
-fn lockin_view(name: &str, total: usize, slot_ms: u64, seed: u64) -> impl FnMut(&[bool], &[f64]) {
+fn lockin_view(name: &str, total: usize, slot_ms: u64) -> impl FnMut(&[bool], &[f64]) {
     let mut board = Board::new();
     let name = name.to_string();
     move |codes, powers| {
         if board.live() {
-            let lines = show::lockin_frame(&board, &name, codes, powers, total, slot_ms, seed);
+            let lines = show::lockin_frame(&board, &name, codes, powers, total, slot_ms);
             board.draw(&lines);
         } else {
             show::log(&name, powers.len(), total);
@@ -185,7 +185,7 @@ pub fn verify(o: &Options) -> Result<(), String> {
     let mut board = Board::new();
     let mut view = |pairs: &[(f64, f64)], total: usize| {
         if board.live() {
-            let lines = show::verify_frame(&board, pairs, total, o.block, seed);
+            let lines = show::verify_frame(&board, pairs, total, o.block);
             board.draw(&lines);
         } else {
             show::log("pairs", pairs.len(), total);
@@ -284,7 +284,7 @@ pub fn lockin(o: &Options) -> Result<(), String> {
         Duration::from_millis(o.slot_ms),
         SETTLE,
         seed,
-        &mut lockin_view(&name, slots, o.slot_ms, seed),
+        &mut lockin_view(&name, slots, o.slot_ms),
     );
     drop(act);
     let verb = verb(o);
@@ -391,7 +391,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut lockin_view("real", 240, 250, 42),
+        &mut lockin_view("real", 240, 250),
     )
     .map_err(|e| e.to_string())?;
     drop(pause);
@@ -402,7 +402,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut lockin_view("placebo", 240, 250, 42),
+        &mut lockin_view("placebo", 240, 250),
     )
     .map_err(|e| e.to_string())?;
     drop(spinner);

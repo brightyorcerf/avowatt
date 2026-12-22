@@ -97,11 +97,11 @@ Moving a process between cgroups needs root, so this action does too. The safety
 
 ### 4.1 Switchback (`verify`)
 
-Blocks with the process paused alternate with blocks where it runs, in random order within each pair. The first seconds of each block are thrown away while the chip settles. The difference in mean power is taken pair by pair, and a bootstrap over the pairs gives a 95% interval. Random order matters: if the order were fixed, a slow drift in heat or frequency would look like an effect.
+Blocks with the process paused alternate with blocks where it runs, in random order within each pair. The first seconds of each block are thrown away while the chip settles. The difference in mean power is taken pair by pair, and a Student-t interval over the pairs gives the 95% interval (see 4.5 for why not a bootstrap). Random order matters: if the order were fixed, a slow drift in heat or frequency would look like an effect.
 
 ### 4.2 Lock-in (`lockin`)
 
-Lock-in borrows a trick from physics labs. The process is paused in a pseudo-random on/off pattern of short slots (a 9-bit sequence that only repeats after 511 steps). avowatt then asks how much of the power signal follows that pattern. Anything that does not follow it is, by construction, other noise. The interval comes from a moving-block bootstrap.
+Lock-in borrows a trick from physics labs. The process is paused in a pseudo-random on/off pattern of short slots (a 9-bit sequence that only repeats after 511 steps). avowatt then asks how much of the power signal follows that pattern. Anything that does not follow it is, by construction, other noise. The interval comes from batch means: the steady slots are cut into 6 consecutive batches, the saving is measured in each, and a Student-t interval is put on those 6 numbers. Neighbouring slots are not independent (heat and clock speed drift slowly), but batches far apart nearly are.
 
 Lock-in is fast (a minute), but it can only resolve fairly large effects. Results are only used by the advisor if the interval is within 25% of the effect.
 
@@ -116,6 +116,20 @@ It answers a narrower question than it might seem. The saving itself does not ne
 ### 4.4 Placebo and self-test
 
 `avowatt lockin selftest` starts a busy loop, runs lock-in on it, and then runs the same pattern again without pausing anything. It passes only if the real run finds the effect within 20% with a strong first stage (here the first stage is a check that pausing works at all, since avowatt controls the busy loop) and the placebo's interval includes zero. If the placebo ever finds an effect, the method is broken, and the self-test fails.
+
+### 4.5 Checking the intervals themselves
+
+A "95% interval" should contain the true value 95% of the time. I checked that by simulation, feeding avowatt's own estimator code thousands of runs where the true saving is known to be zero. The first versions used bootstrap intervals and failed this check:
+
+| Method | Claimed | Actually covered |
+|---|---:|---:|
+| verify, 5 to 6 pairs (bootstrap) | 95% | about 85% |
+| verify, 12 pairs (bootstrap) | 95% | about 90% |
+| lock-in (moving-block bootstrap) | 95% | about 87 to 90% |
+
+A bootstrap from 5 to 12 numbers is known to be overconfident, and the lock-in version only had 8 blocks to resample. The unit test meant to catch this only demanded 90%, so it passed. Since 0.4.2, verify uses a Student-t interval (95.5%, 94.5% and 94.0% coverage at 5, 6 and 12 pairs) and lock-in uses batch means (about 95% for independent or mildly correlated noise, 93% for strongly correlated noise, and 88% in the most extreme case simulated, where each slot keeps 95% of the last one's noise). The tests now check coverage directly, including with correlated noise.
+
+The numbers in section 5 were measured before this change, so their intervals are somewhat too narrow, roughly by a factor of 1.2 to 1.5. None of the conclusions rests on an interval only just clearing zero.
 
 ## 5. Results
 
@@ -182,7 +196,7 @@ Lock-in predicted a larger saving than switchback measured, in all three compari
 - `avowatt lockin` refuses to save a prediction made at the power limit and points to `verify`.
 - Every saved prediction now comes with a warning that it can overstate the saving when other busy programs can use the freed power. The advisor already labels lock-in numbers "predicted, not verified".
 
-These are single runs on one machine with a browser running, so they are reasons for caution, not general results. The full experiments in the design (E1, E2) would record temperature and frequency and repeat each setting.
+Two more caveats. The switchback blocks here were 20 s, shorter than the 28 s window over which the chip averages power to enforce its limit, so at the 10 W limit some of the averaging carries over from one block into the next and also pushes the measured difference toward zero; the default 60 s blocks are longer than that window. And these are single runs on one machine with a browser running, so they are reasons for caution, not general results. The full experiments in the design (E1, E2) would record temperature and frequency and repeat each setting.
 
 ### 5.4 Other observations
 
@@ -196,7 +210,7 @@ These are single runs on one machine with a browser running, so they are reasons
 
 ### 6.1 Testing
 
-95 automated tests pass (66 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
+98 automated tests pass (69 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
 
 - parsers fed hostile input (process names with brackets and spaces, truncated files);
 - the statistics, checked against effects planted in a simulated world, with a placebo that must find nothing;
@@ -219,7 +233,7 @@ The main program has no special capabilities. Energy needs read access to the RA
 ## 7. Limits and honesty
 
 - One laptop, synthetic loads, and one run per setting. Nothing here shows how the numbers look on other machines.
-- The intervals come from a bootstrap inside a single run. They do not cover differences between runs.
+- The intervals describe the noise inside a single run. They do not cover differences between runs. Their coverage was checked by simulation (4.5), not on real repeated runs.
 - Limiting with `cpu.max` needs root, and while limited the process sits outside its session's cgroup, so that cgroup's memory and other limits don't apply to it for the length of the measurement.
 - Wakeup advice is a heuristic. Pausing a process does not reveal what its wakeups cost.
 - The pre-registered hypotheses in `docs/architecture.md` (that under a binding power limit throttling saves less than 5% of power and of energy, and that measured advice beats top-CPU advice) have not been tested. The designed experiments need about two weeks of machine time. What exists is the tool that would run them and the feasibility results above.

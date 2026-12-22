@@ -9,7 +9,6 @@ use crate::stats::{self, Estimate, FirstStage, Rng};
 
 /// Above this a reading is a counter reset, not real power.
 const MAX_PLAUSIBLE_WATTS: f64 = 2000.0;
-const BOOTSTRAP_REPS: usize = 2000;
 /// Lock-in result is usable only when the interval half-width is at most this share of the effect.
 pub const LOCKIN_MAX_RATIO: f64 = 0.25;
 
@@ -189,7 +188,7 @@ pub fn lockin(
         }
         Ok((powers, cpu.into_iter().collect::<Option<Vec<f64>>>()))
     })?;
-    let estimate = stats::lockin_estimate(&codes, &powers, BOOTSTRAP_REPS, seed);
+    let estimate = stats::lockin_estimate(&codes, &powers);
     let first_stage = cpu.and_then(|c| stats::first_stage(&codes, &c));
     Ok(LockIn {
         codes,
@@ -243,7 +242,7 @@ pub fn switchback(
         Ok(results)
     })?;
     let diffs: Vec<f64> = results.iter().map(|(off, on)| off - on).collect();
-    let estimate = stats::paired_estimate(&diffs, BOOTSTRAP_REPS, seed);
+    let estimate = stats::paired_estimate(&diffs);
     Ok(Switchback {
         pairs: results,
         estimate,

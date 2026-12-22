@@ -238,13 +238,13 @@ These measure **the effect of an action**, not "the process's intrinsic energy".
 - A maximal-length PRBS with an independent seed per target. Slot length is chosen by E0 from 250 / 500 / 1000 ms.
 - RAPL `energy_uj` is read every 10 ms. Its effective update rate and quantization are characterized in E0.
 - **Estimator:** reduced form `P_k = b + ρ·c_k + trend_k + Σ other codes + ε`, with first stage `u_k = a + π·c_k + …`.
-  - Uncertainty from a moving-block bootstrap.
+  - Uncertainty from a moving-block bootstrap. (As built: batch means with a Student-t interval, because the bootstrap's intervals covered only 87 to 90% in simulation; see `docs/report.md` §4.5.)
   - An estimate is valid only if F > 10 (for κ) and the CI half-width is below 25% of ρ.
 - **Output:** predicted ΔP for a throttle action, with its CI. It's calibrated against switchback outcomes in E2: if predictions don't track outcomes, the advisor stops using them.
 
 ### 5.4 Switchback A/B (`avowatt verify`)
 - Alternate randomized `action / no-action` blocks: 60s each, with the first 10s of every block discarded as transition. At least 12 pairs.
-- Report realized ΔP (package and psys) with a paired-bootstrap CI.
+- Report realized ΔP (package and psys) with a paired-bootstrap CI. (As built: a paired Student-t interval, since a bootstrap over 5 to 12 pairs covered only 85 to 90%.)
 - The same engine measures outcomes in the experiments.
 
 ### 5.5 Power-limit control (experiment harness only, root)

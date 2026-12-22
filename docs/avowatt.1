@@ -67,8 +67,8 @@ reported as such.
 .TP
 .B verify
 Switchback test: alternate blocks with and without pausing \fIPID\fR, in random order within each
-pair, discard the start of every block, and report the change in package power with a paired
-bootstrap 95% interval. The result is saved for \fBadvise\fR. On a terminal it draws the latest
+pair, discard the start of every block, and report the change in package power with a Student-t
+95% interval over the pairs. The result is saved for \fBadvise\fR. On a terminal it draws the latest
 pair as two bars and every pair's saving on a number line with the interval so far, so you can
 watch the interval narrow and clear zero.
 .TP

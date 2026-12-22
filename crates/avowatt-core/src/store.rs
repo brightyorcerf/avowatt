@@ -94,10 +94,28 @@ fn load<T: for<'a> Deserialize<'a> + Default>(path: &Path) -> T {
         .unwrap_or_default()
 }
 
+/// Writes through a fresh temporary file, then renames it into place. The state dir may be
+/// writable by others (setup-access makes it group-writable) while avowatt runs as root, so the
+/// temporary file is created with O_EXCL and O_NOFOLLOW: anything already at that name,
+/// including a planted symlink, makes the save fail instead of redirecting the write.
 fn save<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
     fs::create_dir_all(path.parent().expect("state files live in a directory"))?;
-    let tmp = path.with_extension("tmp");
-    fs::write(&tmp, serde_json::to_vec_pretty(value)?)?;
+    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o644)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&tmp)?;
+    let written = file
+        .write_all(&serde_json::to_vec_pretty(value)?)
+        .and_then(|()| file.sync_all());
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
     fs::rename(tmp, path)
 }
 
@@ -161,6 +179,23 @@ mod tests {
             power_source: PowerSource::Ac,
             measured_at: at,
         }
+    }
+
+    #[test]
+    fn saving_never_writes_through_a_planted_symlink() {
+        // The state dir can be group-writable (setup-access), and avowatt writes it as root:
+        // a symlink planted at the temporary name must not redirect that write.
+        let dir = std::env::temp_dir().join(format!("avowatt-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim");
+        fs::write(&victim, "precious").unwrap();
+        let tmp = format!("floor.tmp.{}", std::process::id());
+        std::os::unix::fs::symlink(&victim, dir.join(tmp)).unwrap();
+        assert!(save_floors(&dir, &Floors::default()).is_err());
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "precious");
+        assert!(!dir.join("floor.json").exists());
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
