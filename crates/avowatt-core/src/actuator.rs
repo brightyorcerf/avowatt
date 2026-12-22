@@ -248,7 +248,6 @@ pub fn watchdog_main(proc_root: &Path, pid: u32, start_time: u64) -> io::Result<
 pub struct Pause {
     target: Target,
     watchdog: Option<Child>,
-    paused: bool,
 }
 
 impl Pause {
@@ -264,19 +263,12 @@ impl Pause {
         Ok(Pause {
             target,
             watchdog: Some(watchdog),
-            paused: false,
         })
-    }
-
-    pub fn target(&self) -> &Target {
-        &self.target
     }
 
     pub fn set(&mut self, paused: bool) -> io::Result<()> {
         self.target
-            .signal(if paused { libc::SIGSTOP } else { libc::SIGCONT })?;
-        self.paused = paused;
-        Ok(())
+            .signal(if paused { libc::SIGSTOP } else { libc::SIGCONT })
     }
 }
 
