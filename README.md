@@ -10,11 +10,13 @@ Pausing lowered package power.
 
 ## See it
 
-![A busy job's cost drawn live as a square wave in package power, then measured with a 95% interval that narrows until it clears zero](docs/demo.gif)
+![Package power as a glowing green body. Every time the job is paused a dark gap opens in it, and a pale band hangs across the gaps at the power it would have drawn on average. The band gets thinner as pairs are measured, next to the watts saved and the 95% interval](docs/demo.gif)
 
-That's `demo/demo.sh`, recorded on my laptop. A fake render job burns one core while the script pauses and resumes it every 8 seconds, so its cost shows up as a square wave against the chip's power limit. Then `avowatt verify` measures the saving properly. Each dot is one pair of blocks, and the bracket is the 95% interval. You can watch it shrink until it no longer touches zero, and that's the moment the saving stops being a guess. Finally the advisor quotes that number back as its evidence.
+That's `demo/demo.sh`, recorded on my laptop and sped up 8 times. First, `avowatt verify` measures a fake render job that burns one core. The green body is the power of the whole CPU package. avowatt pauses the job in random blocks, and each pause cuts a gap into it. What is missing in the gap is what the job costs.
 
-The colour of the trace is doing work too. It goes from teal to amber to red as power approaches the limit (PL1), because near the limit the rules change: pausing a job that has to finish anyway just makes it take longer.
+The pale band across the gaps is where power would have been without the pause, and it is as thick as the 95% interval. It starts as fog and sharpens as pairs come in. That works because it shares the scale with the power itself: mean paused power plus the saving is mean running power. When the interval no longer touches zero, the saving stops being a guess. Then comes the live view, where the advisor quotes that same number back as its evidence.
+
+Each colour means one thing. Green is running, brown is paused, the dark green at the bottom is what's left when the job is paused (in the live view, the idle floor), and red is only for the power limit (PL1), because near the limit the rules change: pausing a job that has to finish anyway just makes it take longer. In the live view, thick glowing power is measured and the thin bars per process are estimates. The live view needs a terminal of about 124x34 for the large layout, and `verify` about 101x36. Smaller ones get a compact version.
 
 ## The question that started this
 

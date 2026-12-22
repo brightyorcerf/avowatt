@@ -209,8 +209,19 @@ impl Meter for PackageMeter {
 }
 
 fn mean_power(meter: &mut dyn Meter, length: Duration) -> io::Result<(f64, Conditions)> {
+    watched_power(meter, length, &mut |_, _| {})
+}
+
+/// Mean power over `length`, also reporting the power of each second as it passes. The mean
+/// comes from the first and last counter readings only, so watching doesn't change it.
+fn watched_power(
+    meter: &mut dyn Meter,
+    length: Duration,
+    each: &mut dyn FnMut(f64, Conditions),
+) -> io::Result<(f64, Conditions)> {
     let mut conditions = meter.conditions();
     let (j0, t0) = (meter.joules()?, Instant::now());
+    let (mut j, mut t) = (j0, t0);
     loop {
         let left = length.saturating_sub(t0.elapsed());
         if left <= CONDITIONS_EVERY {
@@ -218,9 +229,14 @@ fn mean_power(meter: &mut dyn Meter, length: Duration) -> io::Result<(f64, Condi
             break;
         }
         sleep(CONDITIONS_EVERY);
-        conditions = conditions.merge(meter.conditions());
+        let now = meter.conditions();
+        conditions = conditions.merge(now);
+        let (j_now, t_now) = (meter.joules()?, Instant::now());
+        each((j_now - j) / (t_now - t).as_secs_f64(), now);
+        (j, t) = (j_now, t_now);
     }
     let (j1, t1) = (meter.joules()?, Instant::now());
+    each((j1 - j) / (t1 - t).as_secs_f64(), conditions);
     let watts = (j1 - j0) / (t1 - t0).as_secs_f64();
     Ok((watts, conditions.merge(meter.conditions())))
 }
@@ -310,6 +326,20 @@ pub fn lockin(
 /// Mean power without and with the action over one pair of blocks.
 pub type Pair = (f64, f64);
 
+/// What `switchback` reports while it runs.
+#[derive(Debug, Clone, Copy)]
+pub enum Progress<'a> {
+    /// About one second of power. `settling` seconds are shown but never used in the result.
+    Second {
+        applied: bool,
+        settling: bool,
+        watts: f64,
+        pl1_w: Option<f64>,
+    },
+    /// A pair was completed: every pair so far.
+    Pairs(&'a [Pair]),
+}
+
 #[derive(Debug, Clone)]
 pub struct Switchback {
     /// Mean power without and with the action, one entry per pair of blocks.
@@ -328,7 +358,7 @@ pub fn switchback(
     block: Duration,
     discard: Duration,
     seed: u64,
-    progress: &mut dyn FnMut(&[Pair], usize),
+    progress: &mut dyn FnMut(Progress),
 ) -> io::Result<Switchback> {
     assert!(discard < block, "discard must be shorter than the block");
     let mut rng = Rng::new(seed);
@@ -344,8 +374,21 @@ pub fn switchback(
             };
             for applied in order {
                 action.set(applied)?;
-                sleep(discard);
-                let (watts, conditions) = mean_power(meter, block - discard)?;
+                let second = |settling| {
+                    move |watts, c: Conditions| Progress::Second {
+                        applied,
+                        settling,
+                        watts,
+                        pl1_w: c.pl1_w,
+                    }
+                };
+                if !discard.is_zero() {
+                    let report = second(true);
+                    watched_power(meter, discard, &mut |w, c| progress(report(w, c)))?;
+                }
+                let report = second(false);
+                let (watts, conditions) =
+                    watched_power(meter, block - discard, &mut |w, c| progress(report(w, c)))?;
                 powers[applied as usize] = watts;
                 readings.push(Reading {
                     applied,
@@ -355,7 +398,7 @@ pub fn switchback(
                 });
             }
             results.push((powers[0], powers[1]));
-            progress(&results, pairs);
+            progress(Progress::Pairs(&results));
         }
         Ok((results, readings))
     })?;
@@ -565,6 +608,7 @@ mod tests {
     fn switchback_recovers_the_effect() {
         let world = Shared::new(2.5);
         let (mut meter, mut action) = (world.clone(), world.clone());
+        let (mut settling, mut kept, mut done) = (0, 0, 0);
         let r = switchback(
             &mut meter,
             &mut action,
@@ -572,10 +616,15 @@ mod tests {
             Duration::from_millis(40),
             Duration::from_millis(10),
             4,
-            &mut |_, _| {},
+            &mut |p| match p {
+                Progress::Second { settling: true, .. } => settling += 1,
+                Progress::Second { .. } => kept += 1,
+                Progress::Pairs(p) => done = p.len(),
+            },
         )
         .unwrap();
         let e = r.estimate.unwrap();
+        assert_eq!((settling, kept, done), (12, 12, 6));
         assert_eq!(r.pairs.len(), 6);
         assert!(
             e.lo_w < 2.5 + 0.5 && e.hi_w > 2.5 - 0.5 && e.lo_w > 1.0,

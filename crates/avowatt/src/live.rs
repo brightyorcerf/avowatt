@@ -1,19 +1,22 @@
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::io;
 use std::sync::mpsc::{self, TryRecvError};
 use std::thread;
 use std::time::Duration;
 
+use avowatt_core::advice::{MEASURED, Rule};
+use avowatt_core::limits::Regime;
 use avowatt_core::sampler::{EnergyStatus, Recommendation, Sampler, Sort, Summary, Tick};
 use ratatui::Frame;
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
-use ratatui::symbols::Marker;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
-use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table};
 
+use crate::hud::{
+    self, BUTTER, DIM, FLESH, LEAF, LIMIT, NIGHT, PIT, Rgb, Sample, TEXT, color, fg, mix, panel,
+};
 use crate::text::energy_note;
 
 const TABLE_TICKS: usize = 5;
@@ -21,26 +24,24 @@ const ADVICE_TICKS: usize = 30;
 const ADVICE_EVERY: usize = 5;
 const HISTORY: usize = 300;
 
-const CPU: Color = Color::Rgb(96, 165, 250);
-const IO: Color = Color::Rgb(74, 222, 128);
-const ENERGY: Color = Color::Rgb(251, 191, 36);
-const HOT: Color = Color::Rgb(248, 113, 113);
-const DIM: Color = Color::DarkGray;
-const BASELINE: Color = Color::Rgb(71, 85, 105);
-const PROCESS_COLORS: [Color; 3] = [
-    Color::Rgb(251, 191, 36),
-    Color::Rgb(251, 146, 60),
-    Color::Rgb(244, 114, 182),
-];
-const OTHERS: Color = Color::Rgb(168, 162, 158);
-const IRQ: Color = Color::Rgb(167, 139, 250);
-const UNATTRIBUTED: Color = Color::Rgb(100, 116, 139);
+/// The large layout needs this much room.
+const LARGE_MIN: (u16, u16) = (124, 34);
+/// A process that used this share of a CPU and is then stopped counts as paused. Others, like an
+/// editor someone suspended yesterday, don't matter to the power trace.
+const ACTIVE_CPUS: f64 = 0.05;
+
+const BASELINE: Rgb = (70, 88, 58);
+const PROCESS_COLORS: [Rgb; 3] = [FLESH, (126, 172, 62), LEAF];
+const OTHERS: Rgb = (168, 176, 140);
+const IRQ: Rgb = (120, 128, 100);
+const UNATTRIBUTED: Rgb = (90, 98, 80);
 
 struct Update {
     summary: Summary,
     watts: Option<f64>,
     status: EnergyStatus,
     advice: Option<Vec<Recommendation>>,
+    paused: Vec<u32>,
 }
 
 struct App {
@@ -48,10 +49,13 @@ struct App {
     status: EnergyStatus,
     advice: Vec<Recommendation>,
     watts: Option<f64>,
-    history: VecDeque<f64>,
+    history: Vec<Sample>,
+    paused: Vec<u32>,
     sort: Sort,
     offset: usize,
     ready: bool,
+    /// Off with `NO_COLOR`: without colour the large layout is unreadable.
+    large: bool,
 }
 
 impl App {
@@ -61,10 +65,12 @@ impl App {
             status,
             advice: Vec::new(),
             watts: None,
-            history: VecDeque::new(),
+            history: Vec::new(),
+            paused: Vec::new(),
             sort,
             offset: 0,
             ready: false,
+            large: true,
         }
     }
 
@@ -74,11 +80,16 @@ impl App {
         self.status = u.status;
         self.watts = u.watts;
         if let Some(w) = u.watts {
-            self.history.push_back(w);
+            self.history.push(Sample {
+                watts: w,
+                paused: !u.paused.is_empty(),
+                settling: false,
+            });
             if self.history.len() > HISTORY {
-                self.history.pop_front();
+                self.history.remove(0);
             }
         }
+        self.paused = u.paused;
         if let Some(a) = u.advice {
             self.advice = a;
         }
@@ -115,10 +126,20 @@ impl App {
 
 fn sample_forever(mut sampler: Sampler, tx: mpsc::Sender<Update>) {
     let mut ticks: VecDeque<Tick> = VecDeque::new();
+    let mut active = HashSet::new();
     for n in 1.. {
         thread::sleep(Duration::from_secs(1));
         let tick = sampler.tick();
         let watts = tick.joules.map(|j| j / tick.seconds);
+        let busy = ACTIVE_CPUS * tick.seconds * sampler.hz();
+        let mut paused = Vec::new();
+        for p in &tick.processes {
+            if !p.stopped && p.ticks as f64 >= busy {
+                active.insert(p.id);
+            } else if p.stopped && active.contains(&p.id) {
+                paused.push(p.id.0);
+            }
+        }
         ticks.push_back(tick);
         if ticks.len() > ADVICE_TICKS {
             ticks.pop_front();
@@ -135,6 +156,7 @@ fn sample_forever(mut sampler: Sampler, tx: mpsc::Sender<Update>) {
             watts,
             status: sampler.energy_status(),
             advice,
+            paused,
         };
         if tx.send(update).is_err() {
             return;
@@ -146,6 +168,7 @@ fn sample_forever(mut sampler: Sampler, tx: mpsc::Sender<Update>) {
 pub fn run(sampler: Sampler, sort: Sort, limit: Option<Duration>) -> io::Result<()> {
     let deadline = limit.map(|l| std::time::Instant::now() + l);
     let mut app = App::new(sort, sampler.energy_status());
+    app.large = std::env::var_os("NO_COLOR").is_none();
     let (tx, rx) = mpsc::channel();
     thread::spawn(move || sample_forever(sampler, tx));
 
@@ -188,35 +211,284 @@ pub fn run(sampler: Sampler, sort: Sort, limit: Option<Duration>) -> io::Result<
     result
 }
 
-fn panel(title: &str) -> Block<'_> {
-    Block::default()
-        .borders(Borders::TOP)
-        .border_style(Style::new().fg(DIM))
-        .title(Span::styled(
-            format!(" {title} "),
-            Style::new().add_modifier(Modifier::BOLD),
-        ))
+fn draw(f: &mut Frame, app: &App) {
+    let area = f.area();
+    f.render_widget(
+        Block::new().style(Style::new().fg(color(TEXT)).bg(color(NIGHT))),
+        area,
+    );
+    let [body, keys] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let wide = app.large
+        && area.width >= LARGE_MIN.0
+        && area.height >= LARGE_MIN.1
+        && app.status == EnergyStatus::Available;
+    if wide {
+        draw_large(f, body, app);
+    } else {
+        let tips = app.advice.len().clamp(1, 3) as u16;
+        let [head, table, accounts, advice] = Layout::vertical([
+            Constraint::Length(8),
+            Constraint::Min(4),
+            Constraint::Length(4),
+            Constraint::Length(tips + 1),
+        ])
+        .areas(body);
+        draw_head(f, head, app);
+        draw_table(f, table, app);
+        draw_accounts(f, accounts, app);
+        draw_advice(f, advice, app);
+    }
+    let key = |k: &'static str, what: &'static str| {
+        [Span::styled(k, fg(FLESH)), Span::styled(what, fg(DIM))]
+    };
+    let help: Vec<Span> = [
+        key(" q", " quit    sort by "),
+        key("c", " cpu  "),
+        key("m", " memory  "),
+        key("i", " disk  "),
+        key("e", " energy   "),
+        key("↑↓", " scroll"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    f.render_widget(Paragraph::new(Line::from(help)), keys);
 }
 
-fn draw(f: &mut Frame, app: &App) {
-    let tips = app.advice.len().clamp(1, 3) as u16;
-    let [head, table, accounts, advice, keys] = Layout::vertical([
-        Constraint::Length(8),
-        Constraint::Min(4),
-        Constraint::Length(4),
-        Constraint::Length(tips + 1),
-        Constraint::Length(1),
-    ])
-    .areas(f.area());
-    draw_head(f, head, app);
-    draw_table(f, table, app);
-    draw_accounts(f, accounts, app);
-    draw_advice(f, advice, app);
-    f.render_widget(
-        Paragraph::new(" q quit   sort: c cpu  m memory  i disk  e energy   ↑↓ scroll")
-            .style(Style::new().fg(DIM)),
-        keys,
+/// Power on top as one wide field, the split of it below, one recommendation at the bottom.
+fn draw_large(f: &mut Frame, area: Rect, app: &App) {
+    const LEFT: u16 = 4;
+    let field_rows = (area.height - 21).min(16);
+    let field = Rect::new(LEFT, 3, area.width - LEFT - 32, field_rows);
+    let side = field.right() + 12;
+    let limit = app.summary.pl1_w;
+    let floor = app.summary.floor;
+    let buf = f.buffer_mut();
+    // Two columns per second: a pause of a few seconds is wide enough to see.
+    let wide: Vec<Sample> = app.history.iter().flat_map(|s| [*s, *s]).collect();
+    hud::recent(field, buf, &wide, limit, floor.map(|x| x.watts));
+    let number = app.watts.map_or("--".into(), |w| {
+        if w >= 99.95 {
+            format!("{w:.0}")
+        } else {
+            format!("{w:.1}")
+        }
+    });
+    for (y, row) in (6..).zip(hud::tall_digits(&number)) {
+        buf.set_string(side, y, row, fg(BUTTER));
+    }
+
+    let edge = area.width - LEFT;
+    let mut put = |x: u16, y: u16, text: &str, style: Style| {
+        if x < edge && y < area.height {
+            buf.set_stringn(x, y, text, usize::from(edge - x), style);
+        }
+    };
+    let right = |x: u16, text: &str| x.saturating_sub(text.chars().count() as u16);
+    put(
+        LEFT,
+        1,
+        &format!("package power, last {} s", field.width / 2),
+        fg(TEXT),
     );
+    if let Some(l) = limit {
+        // Near the limit other programs take up the power a pause frees, so say so.
+        let label = if app.summary.regime == Regime::Binding {
+            format!("at the power limit ({l:.0} W): pausing may save less")
+        } else {
+            format!("power limit {l:.0} W")
+        };
+        put(right(field.right(), &label), 1, &label, fg(LIMIT));
+    } else if app.ready {
+        // Silence would look like there is no limit.
+        let label = "power limit unreadable";
+        put(right(field.right(), label), 1, label, fg(DIM));
+    }
+    let interrupted = app.watts.is_none() && !app.history.is_empty();
+    let what = if interrupted {
+        "no reading now"
+    } else {
+        "watts, measured"
+    };
+    put(side, 4, what, fg(DIM));
+    if let Some(fl) = floor {
+        let what = if fl.calibrated {
+            "idle floor"
+        } else {
+            "lowest"
+        };
+        put(side, 13, &format!("{what} {:.1} W", fl.watts), fg(DIM));
+    }
+    let paused: Vec<&str> = app
+        .summary
+        .rows
+        .iter()
+        .filter(|r| app.paused.contains(&r.pid))
+        .map(|r| r.name.as_str())
+        .collect();
+    put(side, 14, &format!("{:.1} CPUs busy", cpus(app)), fg(DIM));
+    if !paused.is_empty() {
+        put(side, 15, &format!("‖ {}", paused.join(", ")), fg(PIT));
+    }
+
+    // The table: who is estimated to use that power. Thin bars, because these are estimates.
+    let y = field.bottom() + 2;
+    let bar_at = LEFT + 22;
+    let end = edge;
+    let (pid, disk, memory, cpu, watts) = (end, end - 9, end - 22, end - 34, end - 44);
+    let bar_width = watts.saturating_sub(bar_at + 9);
+    let secs = app.summary.seconds.max(1e-9);
+    let marked = |label: &str, key: Option<Sort>| {
+        if key == Some(app.sort) {
+            (format!("▾ {label}"), fg(TEXT))
+        } else {
+            (label.to_string(), fg(DIM))
+        }
+    };
+    let calibrated = floor.is_none_or(|f| f.calibrated);
+    let heading = if calibrated {
+        "where it goes, 5 s average"
+    } else {
+        "where it goes, 5 s average; uncalibrated, so jobs may read low"
+    };
+    put(LEFT, y, heading, fg(DIM));
+    for (x, label, key) in [
+        (watts, "est. W", Some(Sort::Energy)),
+        (cpu, "CPU %", Some(Sort::Cpu)),
+        (memory, "memory", Some(Sort::Memory)),
+        (disk, "disk", Some(Sort::Io)),
+        (pid, "pid", None),
+    ] {
+        let (label, style) = marked(label, key);
+        put(right(x, &label), y, &label, style);
+    }
+    let split = app.summary.energy.as_ref();
+    let total = split.map_or(1.0, |e| e.measured_j / secs).max(0.1);
+    let mut line = |y: u16, name: &str, w: Option<f64>, hue: Rgb, style: Style| {
+        put(LEFT, y, &name.chars().take(20).collect::<String>(), style);
+        let Some(w) = w else { return };
+        let halves = (w / total * f64::from(bar_width) * 2.0).round().max(0.0) as usize;
+        let halves = halves.min(usize::from(bar_width) * 2);
+        let bar = "━".repeat(halves / 2) + if halves % 2 == 1 { "╸" } else { "" };
+        put(bar_at, y, &bar, fg(hue));
+        let w = format!("{w:.2}");
+        put(right(watts, &w), y, &w, fg(TEXT));
+    };
+    let advice_at = area.height - 5;
+    let rows_from = y + 2;
+    let rows = usize::from(advice_at.saturating_sub(rows_from + 3));
+    let shown: Vec<_> = app
+        .summary
+        .rows
+        .iter()
+        .skip(app.offset)
+        .take(rows)
+        .collect();
+    let baseline = split.map(|e| e.baseline_j / secs);
+    line(y + 1, "baseline", baseline, hud::BASELINE, fg(DIM));
+    let estimate_hue = mix(LEAF, FLESH, 0.35);
+    for (y, r) in (rows_from..).zip(&shown) {
+        let stopped = app.paused.contains(&r.pid);
+        let (hue, style) = if stopped {
+            (PIT, fg(PIT))
+        } else {
+            (estimate_hue, fg(TEXT))
+        };
+        line(y, &r.name, r.energy_j.map(|j| j / secs), hue, style);
+    }
+    let rest = split.map(|e| {
+        let named: f64 = shown.iter().filter_map(|r| r.energy_j).sum();
+        let processes: f64 = e.process_j.iter().sum();
+        (processes - named + e.irq_j + e.unattributed_j).max(0.0) / secs
+    });
+    let after = rows_from + shown.len() as u16;
+    line(after, "everything else", rest, OTHERS, fg(DIM));
+    if let Some(e) = split {
+        let mut notes = Vec::new();
+        let hidden = e.unattributed_j / secs;
+        if hidden >= 0.5 && hidden >= total * 0.1 {
+            notes.push(format!("unattributed (short-lived or hidden) {hidden:.2}"));
+        }
+        if (e.residual_j / secs).abs() >= 0.05 {
+            notes.push(format!("residual {:+.2}", e.residual_j / secs));
+        }
+        let text = notes.join("   ");
+        put(right(watts, &text), after + 1, &text, fg(DIM));
+    }
+    for (y, r) in (rows_from..).zip(&shown) {
+        let io = match r.io_bytes_per_s {
+            None => "hidden".into(),
+            Some(b) if b < 1.0 => "0".into(),
+            Some(b) => format!("{:.0} kB/s", b / 1e3),
+        };
+        for (x, text, style) in [
+            (cpu, format!("{:.1}", r.cpu_percent), fg(TEXT)),
+            (
+                memory,
+                format!("{:.0} MB", r.rss_bytes as f64 / 1e6),
+                fg(DIM),
+            ),
+            (disk, io, fg(DIM)),
+            (pid, r.pid.to_string(), fg(DIM)),
+        ] {
+            put(right(x, &text), y, &text, style);
+        }
+    }
+
+    // One recommendation. "Don't bother, it's at the power limit" beats everything, then a
+    // measured saving, then the usual order.
+    let measured = |r: &&Recommendation| r.advice.rank.0 == MEASURED;
+    let limited = |r: &&Recommendation| r.advice.rule == Rule::PowerLimitedJob;
+    let tips = &app.advice;
+    let best = tips.iter().find(limited);
+    let Some(r) = best.or(tips.iter().find(measured)).or(tips.first()) else {
+        put(LEFT, advice_at + 1, "nothing to recommend yet", fg(DIM));
+        return;
+    };
+    let claim = format!("{} {}", crate::text::who(r), r.advice.text);
+    let room = usize::from(edge - LEFT);
+    let mut y = advice_at + 1;
+    for line in wrap(&claim, room, 2) {
+        put(LEFT, y, &line, fg(BUTTER).add_modifier(Modifier::BOLD));
+        y += 1;
+    }
+    let style = fg(if measured(&r) { FLESH } else { DIM });
+    for line in wrap(&r.advice.evidence, room, 1) {
+        put(LEFT, y, &line, style);
+    }
+    if tips.len() > 1 {
+        let text = format!("+{} more: avowatt advise", tips.len() - 1);
+        put(right(edge, &text), y + 1, &text, fg(DIM));
+    }
+}
+
+/// Breaks `text` between words into at most `lines` lines. A cut is always marked with "…".
+fn wrap(text: &str, width: usize, lines: usize) -> Vec<String> {
+    let mut out = vec![String::new()];
+    for word in text.split_whitespace() {
+        let line = out.last_mut().expect("never empty");
+        let len = line.chars().count();
+        if len > 0 && len + 1 + word.chars().count() > width {
+            if out.len() == lines {
+                let line = out.last_mut().expect("never empty");
+                *line = line.chars().take(width.saturating_sub(1)).collect();
+                line.push('…');
+                return out;
+            }
+            out.push(word.to_string());
+        } else {
+            if len > 0 {
+                line.push(' ');
+            }
+            line.push_str(word);
+        }
+    }
+    out
+}
+
+fn cpus(app: &App) -> f64 {
+    // `+ 0.0`: an empty sum is -0.0, which would print as "-0.0".
+    app.summary.rows.iter().map(|r| r.cpu_percent).sum::<f64>() / 100.0 + 0.0
 }
 
 fn draw_table(f: &mut Frame, area: Rect, app: &App) {
@@ -225,7 +497,7 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
         if key == Some(app.sort) {
             Cell::from(format!("{label} ▼")).style(style.add_modifier(Modifier::UNDERLINED))
         } else {
-            Cell::from(label).style(style.fg(DIM))
+            Cell::from(label).style(style.fg(color(DIM)))
         }
     };
     let header = Row::new([
@@ -238,24 +510,27 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
     ]);
     let seconds = app.summary.seconds.max(1e-9);
     let rows = app.summary.rows.iter().skip(app.offset).map(|r| {
-        let dim = Style::new().fg(DIM);
+        let dim = fg(DIM);
         let cpu = match r.cpu_percent {
-            p if p >= 80.0 => Style::new().fg(HOT),
-            p if p >= 1.0 => Style::new().fg(CPU),
+            p if p >= 1.0 => fg(mix(LEAF, BUTTER, (p / 100.0).sqrt())),
             _ => dim,
         };
         let io = match r.io_bytes_per_s {
             None => Cell::from("hidden").style(dim),
             Some(b) if b < 1.0 => Cell::from("0").style(dim),
-            Some(b) => Cell::from(format!("{:.1} kB/s", b / 1e3)).style(Style::new().fg(IO)),
+            Some(b) => Cell::from(format!("{:.1} kB/s", b / 1e3)).style(fg(TEXT)),
         };
         let energy = match r.energy_j {
             None => Cell::from("n/a").style(dim),
-            Some(j) => Cell::from(format!("{:.2} W", j / seconds)).style(Style::new().fg(ENERGY)),
+            Some(j) => Cell::from(format!("{:.2} W", j / seconds)).style(fg(FLESH)),
         };
         Row::new([
             Cell::from(r.pid.to_string()).style(dim),
-            Cell::from(r.name.as_str()),
+            if app.paused.contains(&r.pid) {
+                Cell::from(format!("‖ {}", r.name)).style(fg(PIT))
+            } else {
+                Cell::from(r.name.as_str())
+            },
             Cell::from(format!("{:.1}", r.cpu_percent)).style(cpu),
             Cell::from(format!("{:.0} MB", r.rss_bytes as f64 / 1e6)),
             io,
@@ -263,12 +538,12 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
         ])
     });
     let widths = [
+        Constraint::Length(7),
+        Constraint::Min(15),
         Constraint::Length(8),
-        Constraint::Min(16),
-        Constraint::Length(9),
-        Constraint::Length(10),
-        Constraint::Length(13),
-        Constraint::Length(14),
+        Constraint::Length(8),
+        Constraint::Length(11),
+        Constraint::Length(11),
     ];
     let name = if app.ready {
         format!("{} processes", app.summary.rows.len())
@@ -276,90 +551,54 @@ fn draw_table(f: &mut Frame, area: Rect, app: &App) {
         "sampling…".into()
     };
     f.render_widget(
-        Table::new(rows, widths).header(header).block(panel(&name)),
+        Table::new(rows, widths)
+            .header(header)
+            .block(panel(&name, "")),
         area,
     );
 }
 
-/// Three-row digits drawn with half blocks, for the headline wattage.
-fn big_digits(text: &str) -> [String; 3] {
-    let mut rows = [String::new(), String::new(), String::new()];
-    for c in text.chars() {
-        let glyph: [&str; 3] = match c {
-            '0' => ["█▀█", "█ █", "▀▀▀"],
-            '1' => ["▀█ ", " █ ", "▀▀▀"],
-            '2' => ["▀▀█", "█▀▀", "▀▀▀"],
-            '3' => ["▀▀█", " ▀█", "▀▀▀"],
-            '4' => ["█ █", "▀▀█", "  ▀"],
-            '5' => ["█▀▀", "▀▀█", "▀▀▀"],
-            '6' => ["█▀▀", "█▀█", "▀▀▀"],
-            '7' => ["▀▀█", "  █", "  ▀"],
-            '8' => ["█▀█", "█▀█", "▀▀▀"],
-            '9' => ["█▀█", "▀▀█", "▀▀▀"],
-            '.' => [" ", " ", "▀"],
-            _ => ["   ", "   ", "   "],
-        };
-        for (row, part) in rows.iter_mut().zip(glyph) {
-            row.push_str(part);
-            row.push(' ');
-        }
-    }
-    rows
-}
-
-/// Cool when there is headroom, amber halfway, red at the power limit.
-fn heat(fraction: f64) -> Color {
-    let stops = [
-        (0.0, (94, 234, 212)),
-        (0.6, (251, 191, 36)),
-        (1.0, (248, 113, 113)),
-    ];
-    let f = fraction.clamp(0.0, 1.0);
-    let i = if f <= stops[1].0 { 0 } else { 1 };
-    let ((a, ca), (b, cb)) = (stops[i], stops[i + 1]);
-    let t = (f - a) / (b - a);
-    let mix = |x: u8, y: u8| (f64::from(x) + (f64::from(y) - f64::from(x)) * t).round() as u8;
-    Color::Rgb(mix(ca.0, cb.0), mix(ca.1, cb.1), mix(ca.2, cb.2))
-}
-
 fn draw_head(f: &mut Frame, area: Rect, app: &App) {
-    let [left, right] =
-        Layout::horizontal([Constraint::Length(28), Constraint::Min(0)]).areas(area);
-    // `+ 0.0`: an empty sum is -0.0, which would print as "-0.0".
-    let cpu = app.summary.rows.iter().map(|r| r.cpu_percent).sum::<f64>() + 0.0;
+    let [left, _, right] = Layout::horizontal([
+        Constraint::Length(26),
+        Constraint::Length(2),
+        Constraint::Min(0),
+    ])
+    .areas(area);
     let mut lines: Vec<Line> = match app.watts {
         Some(w) => {
-            let color = app.summary.pl1_w.map_or(ENERGY, |pl1| heat(w / pl1));
-            let [a, b, c] = big_digits(&format!("{w:.1}"));
+            let hot = app.summary.pl1_w.is_some_and(|l| w >= l * 0.95);
+            let style = fg(if hot { LIMIT } else { FLESH });
+            let [a, b, c] = hud::big_digits(&format!("{w:.1}"));
             vec![
-                Line::styled(a, Style::new().fg(color)),
-                Line::styled(b, Style::new().fg(color)),
-                Line::from(vec![
-                    Span::styled(c, Style::new().fg(color)),
-                    Span::styled("W", Style::new().fg(color).add_modifier(Modifier::BOLD)),
-                ]),
-                Line::styled("CPU package power", Style::new().fg(DIM)),
+                Line::styled(a, style),
+                Line::styled(b, style),
+                Line::styled(format!("{c} W"), style),
+                Line::styled("CPU package power", fg(DIM)),
             ]
         }
         None => vec![
             Line::raw(""),
-            Line::styled("no energy reading", Style::new().fg(DIM)),
+            Line::styled("no energy reading", fg(DIM)),
             Line::raw(""),
             Line::raw(""),
         ],
     };
     lines.push(Line::from(vec![
-        Span::styled(format!("{:.1}", cpu / 100.0), Style::new().fg(CPU)),
+        Span::styled(format!("{:.1}", cpus(app)), fg(FLESH)),
         Span::raw(" CPUs busy"),
     ]));
     if let Some(pl1) = app.summary.pl1_w {
         lines.push(Line::from(vec![
-            Span::styled(format!("{pl1:.0} W"), Style::new().fg(HOT)),
-            Span::styled(" power limit (PL1)", Style::new().fg(DIM)),
+            Span::styled(format!("{pl1:.0} W"), fg(LIMIT)),
+            Span::styled(" power limit (PL1)", fg(DIM)),
         ]));
     }
-    f.render_widget(Paragraph::new(lines).block(panel("avowatt")), left);
+    f.render_widget(Paragraph::new(lines).block(panel("avowatt", "")), left);
+    draw_trace(f, right, app);
+}
 
+fn draw_trace(f: &mut Frame, area: Rect, app: &App) {
     if app.history.is_empty() {
         let note = if app.status == EnergyStatus::Available {
             "measuring…"
@@ -368,103 +607,31 @@ fn draw_head(f: &mut Frame, area: Rect, app: &App) {
         };
         f.render_widget(
             Paragraph::new(note)
-                .style(Style::new().fg(DIM))
-                .block(panel("package power")),
-            right,
+                .style(fg(DIM))
+                .block(panel("package power", "")),
+            area,
         );
         return;
     }
-    let n = app.history.len().min(usize::from(right.width) * 2).max(2);
-    let data: Vec<f64> = app
-        .history
-        .iter()
-        .skip(app.history.len().saturating_sub(n))
-        .copied()
-        .collect();
-    let last_x = (data.len() - 1).max(1) as f64;
-    let peak = data.iter().copied().fold(0.0, f64::max);
-    let pl1 = app.summary.pl1_w;
-    let top = (peak * 1.15).max(pl1.map_or(0.0, |p| p * 1.12)).max(1.0);
-    let floor = app.summary.floor;
-    let title = format!("package power, last {} s", data.len());
-    let canvas = Canvas::default()
-        .block(panel(&title))
-        .marker(Marker::Braille)
-        .x_bounds([0.0, last_x])
-        .y_bounds([0.0, top])
-        .paint(move |ctx| {
-            // The area under the trace, faint.
-            for (i, &w) in data.iter().enumerate() {
-                ctx.draw(&CanvasLine::new(
-                    i as f64,
-                    0.0,
-                    i as f64,
-                    w,
-                    Color::Rgb(36, 48, 58),
-                ));
-            }
-            ctx.layer();
-            if let Some(p) = pl1 {
-                let mut x = 0.0;
-                while x < last_x {
-                    ctx.draw(&CanvasLine::new(x, p, (x + 2.0).min(last_x), p, HOT));
-                    x += 5.0;
-                }
-            }
-            if let Some(fl) = floor {
-                let dots: Vec<(f64, f64)> = (0..data.len())
-                    .step_by(3)
-                    .map(|i| (i as f64, fl.watts))
-                    .collect();
-                ctx.draw(&Points {
-                    coords: &dots,
-                    color: DIM,
-                });
-            }
-            ctx.layer();
-            for (i, pair) in data.windows(2).enumerate() {
-                let hot = pair[0].max(pair[1]) / pl1.unwrap_or(top);
-                ctx.draw(&CanvasLine::new(
-                    i as f64,
-                    pair[0],
-                    i as f64 + 1.0,
-                    pair[1],
-                    heat(hot),
-                ));
-            }
-            ctx.layer();
-            if let Some(p) = pl1 {
-                ctx.print(
-                    0.0,
-                    p + top * 0.06,
-                    Span::styled(format!("PL1 {p:.0} W, the ceiling"), Style::new().fg(HOT)),
-                );
-            }
-            if let Some(fl) = floor {
-                let what = if fl.calibrated {
-                    "idle floor"
-                } else {
-                    "lowest seen"
-                };
-                // Below its line, so it never lands on the ceiling's label; above it only when
-                // there is no room below.
-                let y = if fl.watts > top * 0.15 {
-                    fl.watts - top * 0.08
-                } else {
-                    fl.watts + top * 0.06
-                };
-                ctx.print(
-                    0.0,
-                    y,
-                    Span::styled(format!("{what} {:.1} W", fl.watts), Style::new().fg(DIM)),
-                );
-            }
-        });
-    f.render_widget(canvas, right);
+    let shown = app.history.len().min(usize::from(area.width));
+    let floor = app.summary.floor.map_or(String::new(), |fl| {
+        let what = if fl.calibrated {
+            "idle floor"
+        } else {
+            "lowest seen"
+        };
+        format!("{what} {:.1} W", fl.watts)
+    });
+    let limit = app.summary.pl1_w;
+    let block = panel(&format!("package power, last {shown} s"), &floor);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let floor = app.summary.floor.map(|fl| fl.watts);
+    hud::recent(inner, f.buffer_mut(), &app.history, limit, floor);
 }
 
 /// Measured energy split into named parts, in watts, largest processes first.
-fn energy_parts(s: &Summary) -> Vec<(String, f64, Color)> {
+fn energy_parts(s: &Summary) -> Vec<(String, f64, Rgb)> {
     let Some(e) = &s.energy else {
         return Vec::new();
     };
@@ -506,11 +673,11 @@ fn cells(values: &[f64], width: usize) -> Vec<usize> {
 }
 
 fn draw_accounts(f: &mut Frame, area: Rect, app: &App) {
-    let block = panel("where the energy went");
+    let block = panel("where the energy went", "");
     let Some(e) = &app.summary.energy else {
         f.render_widget(
             Paragraph::new(energy_note(app.status))
-                .style(Style::new().fg(DIM))
+                .style(fg(DIM))
                 .block(block),
             area,
         );
@@ -524,31 +691,28 @@ fn draw_accounts(f: &mut Frame, area: Rect, app: &App) {
     let bar: Vec<Span> = parts
         .iter()
         .zip(&widths)
-        .map(|((_, _, color), &w)| Span::styled("▆".repeat(w), Style::new().fg(*color)))
+        .map(|((_, _, c), &w)| Span::styled("▆".repeat(w), fg(*c)))
         .collect();
     let secs = app.summary.seconds.max(1e-9);
     let mut legend = vec![Span::styled(
         format!("{:.1} W total   ", e.measured_j / secs),
         Style::new().add_modifier(Modifier::BOLD),
     )];
-    for (name, w, color) in &parts {
-        legend.push(Span::styled("■ ", Style::new().fg(*color)));
+    for (name, w, c) in &parts {
+        legend.push(Span::styled("■ ", fg(*c)));
         legend.push(Span::raw(format!("{name} {w:.1} W   ")));
     }
     let residual = e.residual_j / secs;
     if residual.abs() >= 0.05 {
-        legend.push(Span::styled(
-            format!("residual {residual:+.1} W"),
-            Style::new().fg(DIM),
-        ));
+        legend.push(Span::styled(format!("residual {residual:+.1} W"), fg(DIM)));
     }
+    let regime = crate::text::regime_line(&app.summary);
     let note = Line::styled(
         format!(
-            "baseline: {}.  {}",
-            crate::text::floor_label(&app.summary),
-            crate::text::regime_line(&app.summary)
+            "baseline: {}.  {regime}",
+            crate::text::floor_label(&app.summary)
         ),
-        Style::new().fg(DIM),
+        fg(DIM),
     );
     f.render_widget(
         Paragraph::new(vec![Line::from(bar), Line::from(legend), note]).block(block),
@@ -558,10 +722,7 @@ fn draw_accounts(f: &mut Frame, area: Rect, app: &App) {
 
 fn draw_advice(f: &mut Frame, area: Rect, app: &App) {
     let lines: Vec<Line> = if app.advice.is_empty() {
-        vec![Line::styled(
-            "nothing to recommend yet",
-            Style::new().fg(DIM),
-        )]
+        vec![Line::styled("nothing to recommend yet", fg(DIM))]
     } else {
         app.advice
             .iter()
@@ -577,7 +738,10 @@ fn draw_advice(f: &mut Frame, area: Rect, app: &App) {
             })
             .collect()
     };
-    f.render_widget(Paragraph::new(lines).block(panel("recommendations")), area);
+    f.render_widget(
+        Paragraph::new(lines).block(panel("recommendations", "")),
+        area,
+    );
 }
 
 #[cfg(test)]
@@ -622,6 +786,7 @@ mod tests {
             watts: None,
             status: EnergyStatus::NoPermission,
             advice: None,
+            paused: Vec::new(),
         });
         a
     }
@@ -650,13 +815,11 @@ mod tests {
             watts: Some(8.0),
             status: EnergyStatus::Available,
             advice: None,
+            paused: Vec::new(),
         });
         let s = screen(&a, 120, 24);
         assert!(s.contains("CPU package power") && s.contains("4.00 W"));
-        assert!(
-            s.contains("█▀█") && s.contains("PL1 10 W, the ceiling"),
-            "{s}"
-        );
+        assert!(s.contains("┏━┓") && s.contains("10 W power limit"), "{s}");
         assert!(
             s.contains("8.0 W total") && s.contains("■ proc3 4.0 W"),
             "{s}"
@@ -685,12 +848,109 @@ mod tests {
                 watts: Some(watts),
                 status: EnergyStatus::Available,
                 advice: None,
+                paused: Vec::new(),
             });
         }
         let s = screen(&a, 100, 24);
-        assert!(s.contains("package power, last 144 s"), "{s}");
+        assert!(s.contains("package power, last 72 s"), "{s}");
         assert!(
-            s.contains("idle floor 3.0 W") && s.contains("PL1 19 W"),
+            s.contains("idle floor 3.0 W") && s.contains("19 W power limit"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn a_large_terminal_shows_the_split_and_names_paused_processes() {
+        let mut a = app();
+        a.apply(Update {
+            summary: Summary {
+                seconds: 5.0,
+                rows: vec![row(3, 50.0, 1, Some(0.0))],
+                energy: Some(accounting::split(40.0, 2.0, 5.0, 100, 0, &[100])),
+                pl1_w: Some(10.0),
+                ..Default::default()
+            },
+            watts: Some(8.0),
+            status: EnergyStatus::Available,
+            advice: None,
+            paused: vec![3],
+        });
+        assert!(!screen(&a, 124, 34).contains("at the power limit"));
+        a.summary.regime = Regime::Binding;
+        let tip = |evidence: &str| Recommendation {
+            pid: Some(3),
+            name: "proc3".into(),
+            advice: avowatt_core::advice::Advice {
+                rule: avowatt_core::advice::Rule::Busy,
+                text: "tip".into(),
+                evidence: evidence.into(),
+                rank: (
+                    if evidence.starts_with("measured") {
+                        MEASURED
+                    } else {
+                        0
+                    },
+                    1.0,
+                ),
+            },
+        };
+        a.advice = vec![tip("a guess"), tip("measured saving 4 W")];
+        let s = screen(&a, 124, 34);
+        assert!(
+            s.contains("at the power limit") && s.contains("+1 more: avowatt advise"),
+            "{s}"
+        );
+        assert!(
+            s.contains("measured saving 4 W") && !s.contains("a guess"),
+            "{s}"
+        );
+        assert!(
+            s.contains("watts, measured") && s.contains("‖ proc3"),
+            "{s}"
+        );
+        assert!(
+            s.contains("baseline") && s.contains("everything else"),
+            "{s}"
+        );
+    }
+
+    #[test]
+    fn long_advice_keeps_its_end_or_says_it_was_cut() {
+        let text = "one two three four five six";
+        assert_eq!(wrap(text, 14, 2), ["one two three", "four five six"]);
+        assert_eq!(wrap(text, 14, 1), ["one two three…"]);
+        assert_eq!(wrap("", 14, 1), [""]);
+    }
+
+    #[test]
+    fn the_large_layout_admits_what_it_does_not_know() {
+        let mut a = app();
+        let summary = |calibrated| Summary {
+            seconds: 5.0,
+            rows: vec![row(3, 50.0, 1, Some(0.0))],
+            energy: Some(accounting::split(40.0, 2.0, 5.0, 100, 0, &[100])),
+            floor: Some(avowatt_core::sampler::Floor {
+                watts: 2.0,
+                calibrated,
+            }),
+            ..Default::default()
+        };
+        let update = |calibrated, watts, paused| Update {
+            summary: summary(calibrated),
+            watts,
+            status: EnergyStatus::Available,
+            advice: None,
+            paused,
+        };
+        a.apply(update(false, Some(8.0), vec![3]));
+        let s = screen(&a, 124, 34);
+        assert!(s.contains("power limit unreadable"), "{s}");
+        assert!(s.contains("uncalibrated"), "{s}");
+        assert!(s.contains("CPUs busy") && s.contains("‖ proc3"), "{s}");
+        a.apply(update(true, None, vec![]));
+        let s = screen(&a, 124, 34);
+        assert!(
+            s.contains("no reading now") && !s.contains("uncalibrated"),
             "{s}"
         );
     }

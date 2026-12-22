@@ -45,7 +45,8 @@ interrupts, unattributed CPU time and a signed residual, add up to the measured 
 .B live
 Interactive view, updated every second. This is the default. With energy access it shows package
 power as large digits and as a trace drawn against the power limit (PL1) and the idle floor, and a
-bar of where the energy went. With \fB\-\-seconds\fR it exits after that long.
+bar of where the energy went. Terminals of at least 124x34 get a larger layout. Stretches where
+a busy process was stopped are marked as paused. With \fB\-\-seconds\fR it exits after that long.
 .TP
 .B top
 Observe for a few seconds, print a ranked table, and exit. Kernel threads are shown as one row.

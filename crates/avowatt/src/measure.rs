@@ -7,7 +7,7 @@ use std::process::{Child, Command};
 use std::time::Duration;
 
 use avowatt_core::actuator::{self, Pause, Refusal, Target, Throttle};
-use avowatt_core::experiment::{self, LockIn, PackageMeter, Placebo, Reading};
+use avowatt_core::experiment::{self, LockIn, PackageMeter, Placebo, Progress, Reading};
 use avowatt_core::limits::Regime;
 use avowatt_core::sampler::{Sampler, sanitize};
 use avowatt_core::stats::Estimate;
@@ -15,7 +15,8 @@ use avowatt_core::store::{self, Effect, Method, PowerSource};
 use avowatt_core::sys;
 
 use crate::Options;
-use crate::show::{self, Board};
+use crate::hud::Sample;
+use crate::show::{self, Board, Run};
 
 const SETTLE: Duration = Duration::from_secs(2);
 /// Stricter than the advisor's 25%: the E0 gate from the design.
@@ -260,15 +261,59 @@ pub fn verify(o: &Options) -> Result<(), String> {
     );
     let seed = seed(o);
     let mut board = Board::new();
-    let mut view = |pairs: &[(f64, f64)], total: usize| {
-        if board.live() {
-            let lines = show::verify_frame(&board, pairs, total, o.block);
-            board.draw(&lines);
+    let mut run = Run {
+        total: o.pairs,
+        block_s: o.block,
+        name: name.clone(),
+        verb: if o.throttle.is_some() {
+            "limited"
         } else {
-            show::log("pairs", pairs.len(), total);
+            "paused"
+        },
+        ..Default::default()
+    };
+    let mut view = |p: Progress| {
+        let mut finished_pair = true;
+        match p {
+            Progress::Second {
+                applied,
+                settling,
+                watts,
+                pl1_w,
+            } => {
+                let new_block = run
+                    .samples
+                    .last()
+                    .is_none_or(|s| s.paused != applied || (settling && !s.settling));
+                if new_block {
+                    run.blocks.push(applied);
+                }
+                run.samples.push(Sample {
+                    watts,
+                    paused: applied,
+                    settling,
+                });
+                run.limit = pl1_w;
+                finished_pair = false;
+            }
+            Progress::Pairs(pairs) => run.pairs = pairs.to_vec(),
+        }
+        if !board.live() {
+            if finished_pair {
+                show::log("pairs", run.pairs.len(), run.total);
+            }
+        } else if let Some(lines) = show::verify_hud(&board, &run) {
+            board.draw(&lines);
+        } else if finished_pair {
+            board.draw(&show::verify_frame(
+                &board,
+                &run.pairs,
+                run.total,
+                run.block_s,
+            ));
         }
     };
-    view(&[], o.pairs);
+    view(Progress::Pairs(&[]));
     let result = experiment::switchback(
         &mut meter,
         &mut act,

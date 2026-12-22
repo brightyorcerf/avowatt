@@ -155,6 +155,7 @@ mod tests {
                 ticks: 50,
                 rss_bytes: 1 << 20,
                 io_bytes: None,
+                stopped: false,
             }],
             started: vec![],
         }

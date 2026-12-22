@@ -48,6 +48,9 @@ pub struct ProcDelta {
     pub ticks: u64,
     pub rss_bytes: u64,
     pub io_bytes: Option<u64>,
+    /// Stopped by a signal when it was sampled (state T). Absent from older recordings.
+    #[serde(default)]
+    pub stopped: bool,
 }
 
 /// What happened between two consecutive samples.
@@ -237,6 +240,7 @@ impl Sampler {
                         .io_bytes
                         .zip(old.io_bytes)
                         .map(|((r1, w1), (r0, w0))| r1.saturating_sub(r0) + w1.saturating_sub(w0)),
+                    stopped: p.stopped,
                 })
             })
             .collect();
@@ -566,6 +570,7 @@ mod tests {
             ticks,
             rss_bytes: pid as u64,
             io_bytes: io,
+            stopped: false,
         }
     }
 

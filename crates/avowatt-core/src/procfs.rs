@@ -69,6 +69,8 @@ pub struct ProcSample {
     pub rss_pages: Option<u64>,
     /// `None` means not observable (usually another user's process), never zero.
     pub io_bytes: Option<(u64, u64)>,
+    /// Stopped by a signal (state T).
+    pub stopped: bool,
 }
 
 fn parse_io(io: &str) -> Option<(u64, u64)> {
@@ -98,6 +100,7 @@ pub fn sample_process(proc_root: &Path, pid: u32) -> Option<ProcSample> {
         cpu_ticks: stat.cpu_ticks,
         rss_pages,
         io_bytes,
+        stopped: stat.state == 'T',
     })
 }
 

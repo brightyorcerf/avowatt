@@ -1,4 +1,5 @@
 mod doctor;
+mod hud;
 mod live;
 mod measure;
 mod show;

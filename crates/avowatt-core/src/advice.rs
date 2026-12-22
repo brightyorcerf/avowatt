@@ -66,6 +66,9 @@ pub struct Advice {
     pub rank: (u8, f64),
 }
 
+/// First part of the rank of advice backed by a measured saving whose interval clears zero.
+pub const MEASURED: u8 = 3;
+
 fn age(seconds: u64) -> String {
     match seconds {
         s if s < 3600 => "under an hour ago".into(),
@@ -79,7 +82,7 @@ fn age(seconds: u64) -> String {
 fn interval(e: &Effect) -> String {
     let x = e.estimate;
     format!(
-        "{:.2} W (95% interval {:.2} to {:.2}) by {}, measured {} on a process with this name",
+        "{:.2} W (95% interval {:.2} to {:.2}) by {}, {} on a process with this name",
         x.saving_w,
         x.lo_w,
         x.hi_w,
@@ -101,7 +104,12 @@ fn busy_evidence(o: &Observed) -> (String, (u8, f64)) {
             "measured saving {} with avowatt verify",
             interval(v)
         ));
-        (3, v.estimate.saving_w)
+        // Only a saving that is clearly above zero is a reason to act.
+        if v.estimate.lo_w > 0.0 {
+            (MEASURED, v.estimate.saving_w)
+        } else {
+            (0, o.cpu_percent)
+        }
     } else if let Some(p) = o.predicted {
         parts.push(format!(
             "predicted saving {} from lock-in, not verified",
@@ -134,7 +142,7 @@ pub fn advise(o: &Observed) -> Vec<Advice> {
             out.push(Advice {
                 rule: Rule::PowerLimitedJob,
                 text: format!(
-                    "used {:.0}% of one CPU while the CPU was at its power limit. It is a job that finishes on its own, so pausing it will likely not save energy, only delay it. Let it finish, or lower the power limit instead.",
+                    "used {:.0}% of one CPU while the CPU was at its power limit. It finishes on its own, so pausing it will likely only delay it, not save energy. Let it finish, or lower the power limit.",
                     o.cpu_percent
                 ),
                 evidence: "power-limit rule from avowatt's hypothesis H1/H2, not yet tested on this machine".into(),
@@ -144,6 +152,8 @@ pub fn advise(o: &Observed) -> Vec<Advice> {
             let (evidence, rank) = busy_evidence(o);
             let what = if o.finite_job {
                 "It is a job that finishes on its own: pausing it delays the work and may not save energy overall."
+            } else if o.verified.is_some_and(|v| v.estimate.lo_w <= 0.0) {
+                "But pausing or limiting it showed no clear saving when it was measured."
             } else {
                 "If you don't need it now, pause or close it."
             };

@@ -6,11 +6,15 @@
 use std::io::{self, IsTerminal, Write};
 
 use avowatt_core::stats::{self, Estimate};
+use ratatui::buffer::Buffer;
+use ratatui::layout::Rect;
+use ratatui::style::Style;
 
-type Rgb = (u8, u8, u8);
-const RUNNING: Rgb = (251, 191, 36);
-const PAUSED: Rgb = (94, 234, 212);
-const INTERVAL: Rgb = (240, 240, 240);
+use crate::hud::{self, BUTTER, DIM, FLESH, Field, LIMIT, Rgb, SKIN, Sample, TEXT, color, fg};
+
+const RUNNING: Rgb = hud::FLESH;
+const PAUSED: Rgb = hud::PIT;
+const INTERVAL: Rgb = BUTTER;
 const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Fewer resamples than the final result: the picture only needs to look right.
 const LABEL: usize = 10;
@@ -38,7 +42,7 @@ impl Board {
     fn width(&self) -> usize {
         ratatui::crossterm::terminal::size()
             .map_or(80, |(w, _)| usize::from(w))
-            .clamp(40, 120)
+            .clamp(40, 140)
             - 1
     }
 
@@ -90,7 +94,7 @@ fn label(s: &str) -> String {
     format!("{s:<LABEL$}")
 }
 
-fn left(seconds: u64) -> String {
+fn left_text(seconds: u64) -> String {
     match seconds {
         0 => String::new(),
         s if s < 90 => format!("{s} s left"),
@@ -128,7 +132,309 @@ fn levels(values: &[f64]) -> Vec<char> {
         .collect()
 }
 
-/// `verify`: the latest pair as two bars, then every pair's saving and the 95% interval on a
+/// Every pair's saving and the 95% interval on one number line that always includes zero.
+struct Axis {
+    dots: String,
+    line: String,
+    lo: String,
+    hi: String,
+    estimate: Option<Estimate>,
+}
+
+fn axis(pairs: &[(f64, f64)], width: usize) -> Axis {
+    let diffs: Vec<f64> = pairs.iter().map(|(off, on)| off - on).collect();
+    let estimate = (diffs.len() >= 2)
+        .then(|| stats::paired_estimate(&diffs))
+        .flatten();
+    let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
+    for &d in &diffs {
+        lo = lo.min(d);
+        hi = hi.max(d);
+    }
+    if let Some(e) = estimate {
+        lo = lo.min(e.lo_w);
+        hi = hi.max(e.hi_w);
+    }
+    let pad = (hi - lo) * 0.08;
+    let (lo, hi) = (lo - pad, hi + pad);
+    let at = |w: f64| (((w - lo) / (hi - lo)) * (width - 1) as f64).round() as usize;
+
+    let mut dots = vec![' '; width];
+    for &d in &diffs {
+        dots[at(d)] = '•';
+    }
+    let mut line: Vec<char> = vec!['─'; width];
+    line[at(0.0)] = '┼';
+    if let Some(e) = estimate {
+        let (l, h, m) = (at(e.lo_w), at(e.hi_w), at(e.saving_w));
+        for c in &mut line[l..=h] {
+            *c = '━';
+        }
+        line[l] = '[';
+        line[h] = ']';
+        line[m] = '●';
+    }
+    Axis {
+        dots: dots.into_iter().collect(),
+        line: line.into_iter().collect(),
+        // `+ 0.0` turns -0.0 into 0.0.
+        lo: format!("{:.1} W", (lo * 10.0).round() / 10.0 + 0.0),
+        hi: format!("{hi:.1} W"),
+        estimate,
+    }
+}
+
+fn verdict(e: &Estimate) -> &'static str {
+    if e.lo_w > 0.0 {
+        "clears zero"
+    } else if e.hi_w < 0.0 {
+        "below zero"
+    } else {
+        "overlaps zero"
+    }
+}
+
+/// Everything `verify` knows while it runs.
+#[derive(Default)]
+pub struct Run {
+    pub pairs: Vec<(f64, f64)>,
+    pub total: usize,
+    pub block_s: u64,
+    pub samples: Vec<Sample>,
+    pub limit: Option<f64>,
+    /// Whether the target was paused in each block so far, the current one last.
+    pub blocks: Vec<bool>,
+    /// The target's name, safe to print.
+    pub name: String,
+    /// What is done to it: "paused" or "limited".
+    pub verb: &'static str,
+}
+
+/// Lines printed above and below the picture.
+const AROUND: u16 = 10;
+const HUD_WIDTH: usize = 100;
+
+/// `verify` on a large terminal: the whole experiment as one body of power with a gap for every
+/// paused block, and the interval hanging in the gaps. `None` when it doesn't fit or colour is off.
+pub fn verify_hud(b: &Board, run: &Run) -> Option<Vec<String>> {
+    let width = b.width();
+    let rows = ratatui::crossterm::terminal::size().map_or(24, |(_, h)| h);
+    if !b.color || width < HUD_WIDTH || rows < 26 + AROUND {
+        return None;
+    }
+    let height = (rows - AROUND).min(30);
+    let buf = verify_picture(run, width as u16, height);
+    Some(hud::to_ansi(&buf, b.color))
+}
+
+/// One entry per column of the field, spread over the whole experiment. A column that covers
+/// several seconds shows their mean, but never mixes running and paused seconds.
+fn columns(run: &Run, width: usize) -> Vec<Option<Sample>> {
+    let seconds = run.total * 2 * run.block_s as usize;
+    (0..width)
+        .map(|c| {
+            let from = c * seconds / width;
+            let to = ((c + 1) * seconds / width).max(from + 1);
+            let part = run.samples.get(from..to.min(run.samples.len()))?;
+            let last = *part.last()?;
+            let same: Vec<f64> = part
+                .iter()
+                .filter(|s| s.paused == last.paused)
+                .map(|s| s.watts)
+                .collect();
+            Some(Sample {
+                watts: same.iter().sum::<f64>() / same.len() as f64,
+                ..last
+            })
+        })
+        .collect()
+}
+
+fn verify_picture(run: &Run, width: u16, height: u16) -> Buffer {
+    let area = Rect::new(0, 0, width, height);
+    let mut buf = Buffer::empty(area);
+    buf.set_style(area, Style::new().fg(color(TEXT)).bg(color(hud::NIGHT)));
+    // The field, the interval next to it, then the number.
+    const LEFT: u16 = 4;
+    const FIRST: u16 = 5;
+    let field = usize::from(width - LEFT - 31);
+    let (end, rows) = (LEFT + field as u16, height - 10);
+    let side = end + 12;
+
+    let done = run.pairs.len();
+    let finished = done >= run.total;
+    let mean = |f: fn(&(f64, f64)) -> f64| {
+        (done > 0).then(|| run.pairs.iter().map(f).sum::<f64>() / done as f64)
+    };
+    let (running, paused) = (mean(|p| p.0), mean(|p| p.1));
+    let estimate = axis(&run.pairs, 40).estimate;
+
+    let columns = columns(run, field);
+    let body = Field {
+        at: (
+            LEFT.into(),
+            usize::from(FIRST) * 2,
+            field,
+            usize::from(rows) * 2,
+        ),
+        columns: &columns,
+        top: hud::scale(&run.samples, run.limit),
+        floor: paused,
+        limit: run.limit,
+    };
+    let now = columns.iter().take_while(|c| c.is_some()).count();
+    // Mean paused power plus the saving is mean running power, so the interval belongs on the same
+    // scale: this is where power would have been without the pause.
+    let ghost = estimate.zip(paused);
+    let strength = |x: usize| match columns.get(x) {
+        Some(Some(s)) if !s.paused => 0.0,
+        // Nothing is claimed about seconds that haven't happened.
+        Some(None) => 0.0,
+        _ => 1.0,
+    };
+    body.draw(area, &mut buf, |canvas| {
+        let Some((e, p)) = ghost else { return };
+        let (high, low) = (body.y(p + e.hi_w), body.y(p + e.lo_w));
+        let half = ((low - high) / 2.0).max(0.5);
+        let fog = (0.9 / half).clamp(0.22, 0.6);
+        for x in 0..field + 9 {
+            for y in high as usize..=low as usize {
+                let cover = (low.min(y as f64 + 1.0) - high.max(y as f64)).clamp(0.0, 1.0);
+                let off = ((y as f64 + 0.5 - (high + low) / 2.0) / half)
+                    .abs()
+                    .min(1.0);
+                let a = fog * cover * (1.0 - 0.55 * off) * strength(x);
+                canvas.light(usize::from(LEFT) + x, y, hud::FOG, a);
+            }
+        }
+    });
+    if let Some((e, p)) = ghost {
+        for x in (0..field + 9).filter(|&x| strength(x) > 0.0) {
+            body.line(
+                area,
+                &mut buf,
+                usize::from(LEFT) + x,
+                p + e.saving_w,
+                BUTTER,
+            );
+        }
+        // The saving as a height, from the paused level up to the estimate.
+        let row = |w: f64| (body.y(w) / 2.0) as u16;
+        let (from, to) = (row(p + e.saving_w), row(p));
+        for y in from.min(to) + 1..from.max(to) {
+            let cell = &mut buf[(end + 6, y)];
+            let ground = hud::ground(cell, 0.5);
+            cell.set_symbol("│").set_fg(color(BUTTER)).set_bg(ground);
+        }
+        for x in 4..9 {
+            body.line(area, &mut buf, usize::from(end) + x, p, BUTTER);
+        }
+    }
+    if !finished && now < field {
+        for y in FIRST..FIRST + rows {
+            let cell = &mut buf[(LEFT + now as u16, y)];
+            cell.set_symbol("│").set_fg(color(DIM));
+        }
+    }
+    let number = match estimate {
+        Some(e) if e.saving_w.abs() >= 99.95 => format!("{:.0}", e.saving_w),
+        Some(e) => format!("{:.1}", e.saving_w),
+        None => "--".into(),
+    };
+    let hue = if estimate.is_some() { BUTTER } else { SKIN };
+    for (y, row) in (9..).zip(hud::tall_digits(&number)) {
+        buf.set_string(side, y, row, fg(hue));
+    }
+
+    let mut put = |x: u16, y: u16, text: &str, style: Style| {
+        if x < width && y < height {
+            buf.set_stringn(x, y, text, usize::from(width - x), style);
+        }
+    };
+    let right = |edge: u16, text: &str| edge.saturating_sub(text.chars().count() as u16);
+    let title = format!("what disappears when {} is {}?", run.name, run.verb);
+    put(LEFT, 1, &title, fg(TEXT));
+    let elapsed = run.samples.len() as u64;
+    let left = if finished {
+        format!("all {} pairs measured", run.total)
+    } else {
+        left_text((run.total as u64 * 2 * run.block_s).saturating_sub(elapsed))
+    };
+    put(right(width - 2, &left), 1, &left, fg(DIM));
+    if let Some(l) = run.limit {
+        let label = format!("power limit {l:.0} W");
+        let y = (body.y(l) / 2.0) as u16;
+        put(right(end, &label), y.saturating_sub(1), &label, fg(LIMIT));
+    }
+    // Name one running and one paused block, inside their first appearance.
+    let block = field as f64 / (run.total * 2) as f64;
+    let named = |what: bool| run.blocks.iter().position(|&b| b == what);
+    let bottom = FIRST + rows;
+    for (what, label, style) in [(false, "running", fg(BUTTER)), (true, run.verb, fg(PAUSED))] {
+        let Some(i) = named(what) else { continue };
+        let room = block as usize;
+        // Only once the block is drawn, and only if the word fits in it.
+        if room > label.len() && now as f64 >= (i + 1) as f64 * block {
+            let x = LEFT + (i as f64 * block + (block - label.len() as f64) / 2.0).round() as u16;
+            let level = if what { paused } else { None };
+            let y = level.map_or(bottom - rows / 2, |p| (body.y(p) / 2.0) as u16 - 3);
+            put(x, y, label, style);
+        }
+    }
+    // Leave out numbers that would run into each other.
+    let every = (4.0 / (block * 2.0)).ceil().max(1.0) as usize;
+    for i in (0..run.total).step_by(every) {
+        let x = LEFT + ((i as f64 + 0.5) * block * 2.0) as u16;
+        let c = if i < done { TEXT } else { SKIN };
+        if i == 0 {
+            put(x.saturating_sub(5).max(LEFT), bottom + 1, "pair 1", fg(c));
+        } else {
+            put(x, bottom + 1, &format!("{}", i + 1), fg(c));
+        }
+    }
+    let note = if estimate.is_some() {
+        "pale band: mean power if never paused, as thick as the 95% interval of the saving"
+    } else {
+        "the pale band and the saving appear after two pairs of blocks"
+    };
+    let note = note.replace("paused", run.verb);
+    put(LEFT, bottom + 3, &note, fg(TEXT));
+    let mut x = LEFT;
+    for (colour, meaning, c) in [
+        ("green", "running", FLESH),
+        ("brown", run.verb, PAUSED),
+        ("faint", "settling, not counted", DIM),
+    ] {
+        let key = format!("{colour}: {meaning}");
+        put(x, bottom + 4, &key, fg(c));
+        x += key.len() as u16 + 3;
+    }
+
+    put(side, 7, "watts saved", fg(DIM));
+    match (estimate, paused, running) {
+        (Some(e), Some(p), Some(r)) => {
+            put(end + 2, (body.y(p) / 2.0) as u16, "0", fg(DIM));
+            put(side, 15, "95% interval", fg(DIM));
+            put(
+                side,
+                16,
+                &format!("{:.2} to {:.2} W", e.lo_w, e.hi_w),
+                fg(TEXT),
+            );
+            let style = fg(if e.lo_w > 0.0 { FLESH } else { PAUSED });
+            put(side, 18, verdict(&e), style);
+            if !finished {
+                let so_far = format!("so far ({done} of {})", run.total);
+                put(side, 19, &so_far, fg(DIM));
+            }
+            put(side, bottom + 1, &format!("{r:.2} − {p:.2} W"), fg(DIM));
+        }
+        _ => put(side, 15, "needs two pairs", fg(DIM)),
+    }
+    buf
+}
+
+/// `verify` on a small terminal: the latest pair as two bars, then every pair's saving and the 95% interval on a
 /// number line that always includes zero, so you can see whether the interval clears it.
 pub fn verify_frame(b: &Board, pairs: &[(f64, f64)], total: usize, block_s: u64) -> Vec<String> {
     let width = b.width();
@@ -139,7 +445,7 @@ pub fn verify_frame(b: &Board, pairs: &[(f64, f64)], total: usize, block_s: u64)
         format!("all {total} pairs measured")
     };
     let remaining = (total - done) as u64 * 2 * block_s;
-    let mut lines = vec![spread(b, &head, &left(remaining), width)];
+    let mut lines = vec![spread(b, &head, &left_text(remaining), width)];
     let span = width - LABEL - 9;
     match pairs.last() {
         None => {
@@ -162,67 +468,30 @@ pub fn verify_frame(b: &Board, pairs: &[(f64, f64)], total: usize, block_s: u64)
     }
     lines.push(String::new());
 
-    let diffs: Vec<f64> = pairs.iter().map(|(off, on)| off - on).collect();
-    let estimate = (diffs.len() >= 2)
-        .then(|| stats::paired_estimate(&diffs))
-        .flatten();
-    let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
-    for &d in &diffs {
-        lo = lo.min(d);
-        hi = hi.max(d);
-    }
-    if let Some(e) = estimate {
-        lo = lo.min(e.lo_w);
-        hi = hi.max(e.hi_w);
-    }
-    let pad = (hi - lo) * 0.08;
-    let (lo, hi) = (lo - pad, hi + pad);
-    let axis = width - LABEL;
-    let at = |w: f64| (((w - lo) / (hi - lo)) * (axis - 1) as f64).round() as usize;
-
-    let mut dots = vec![' '; axis];
-    for &d in &diffs {
-        dots[at(d)] = '•';
-    }
-    let dots: String = dots.into_iter().collect();
-    lines.push(format!("{}{}", label("each pair"), b.dim(&dots)));
-
-    let mut line: Vec<char> = vec!['─'; axis];
-    line[at(0.0)] = '┼';
-    let mut summary = b.dim("the interval appears after two pairs");
-    if let Some(e) = estimate {
-        let (l, h, m) = (at(e.lo_w), at(e.hi_w), at(e.saving_w));
-        for c in &mut line[l..=h] {
-            *c = '━';
-        }
-        line[l] = '[';
-        line[h] = ']';
-        line[m] = '●';
-        let verdict = if e.lo_w > 0.0 {
-            "clears zero"
-        } else if e.hi_w < 0.0 {
-            "below zero"
-        } else {
-            "overlaps zero"
-        };
-        summary = format!(
-            "saving {:.2} W ({:.2} to {:.2}), {}",
-            e.saving_w,
-            e.lo_w,
-            e.hi_w,
-            b.dim(verdict)
-        );
-    }
-    let line: String = line.into_iter().collect();
-    lines.push(format!("{}{}", label("95% CI"), b.paint(INTERVAL, &line)));
-    // `+ 0.0` turns -0.0 into 0.0.
-    let ends = format!("{:.1} W", (lo * 10.0).round() / 10.0 + 0.0);
-    let end = format!("{hi:.1} W");
+    let width = width - LABEL;
+    let a = axis(pairs, width);
+    lines.push(format!("{}{}", label("each pair"), b.dim(&a.dots)));
+    lines.push(format!("{}{}", label("95% CI"), b.paint(INTERVAL, &a.line)));
+    let gap = width.saturating_sub(a.lo.len() + a.hi.len());
     lines.push(b.dim(&format!(
-        "{}{ends}{}{end}",
+        "{}{}{}{}",
         " ".repeat(LABEL),
-        " ".repeat(axis.saturating_sub(ends.len() + end.len()))
+        a.lo,
+        " ".repeat(gap),
+        a.hi
     )));
+    let summary = a.estimate.map_or_else(
+        || b.dim("the interval appears after two pairs"),
+        |e| {
+            format!(
+                "saving {:.2} W ({:.2} to {:.2}), {}",
+                e.saving_w,
+                e.lo_w,
+                e.hi_w,
+                b.dim(verdict(&e))
+            )
+        },
+    );
     lines.push(format!("{}{summary}", " ".repeat(LABEL)));
     lines
 }
@@ -243,7 +512,7 @@ pub fn lockin_frame(
     let skip = done.saturating_sub(window);
     let head = format!("{name}: slot {done} of {total}");
     let remaining = (total - done) as u64 * slot_ms / 1000;
-    let mut lines = vec![spread(b, &head, &left(remaining), width)];
+    let mut lines = vec![spread(b, &head, &left_text(remaining), width)];
     let color = |paused: bool| if paused { PAUSED } else { RUNNING };
     let pattern: String = codes[skip..done]
         .iter()
@@ -285,7 +554,12 @@ pub fn calibrate_frame(b: &Board, watts: &[f64], total: usize) -> Vec<String> {
     let width = b.width();
     let skip = watts.len().saturating_sub(width - LABEL);
     let head = format!("second {} of {total}", watts.len());
-    let mut lines = vec![spread(b, &head, &left((total - watts.len()) as u64), width)];
+    let mut lines = vec![spread(
+        b,
+        &head,
+        &left_text((total - watts.len()) as u64),
+        width,
+    )];
     let trace: String = levels(&watts[skip..]).into_iter().collect();
     lines.push(format!("{}{}", label("power"), b.paint(PAUSED, &trace)));
     let c = avowatt_core::experiment::calibration_from(watts.to_vec());
@@ -328,6 +602,37 @@ mod tests {
                 .any(|l| l.contains('[') && l.contains(']') && l.contains('●'))
         );
         assert!(lines.iter().any(|l| l.contains("clears zero")));
+    }
+
+    #[test]
+    fn verify_hud_shows_blocks_trace_and_verdict() {
+        let mut run = Run {
+            total: 3,
+            block_s: 8,
+            limit: Some(20.0),
+            name: "job".into(),
+            verb: "paused",
+            ..Default::default()
+        };
+        let text = |run: &Run| hud::to_ansi(&verify_picture(run, 109, 26), false).join("\n");
+        assert!(text(&run).contains("needs two pairs"));
+        for i in 0..48 {
+            let paused = (i / 8) % 2 == 1;
+            run.samples.push(Sample {
+                watts: if paused { 4.0 } else { 15.0 },
+                paused,
+                settling: i % 8 < 2,
+            });
+        }
+        run.blocks = vec![false, true, false, true, false, true];
+        run.pairs = vec![(15.0, 4.0), (15.2, 4.1), (14.9, 4.0)];
+        let t = text(&run);
+        assert!(
+            t.contains("when job is paused?") && t.contains("clears zero"),
+            "{t}"
+        );
+        assert!(t.contains("all 3 pairs measured") && t.contains("paused"));
+        assert!(t.lines().all(|l| l.chars().count() == 109));
     }
 
     #[test]

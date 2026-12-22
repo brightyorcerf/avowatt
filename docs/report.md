@@ -145,7 +145,7 @@ All measurements are from one laptop (Intel Core i7-1165G7, Linux 5.15), 21 to 2
 | Lock-in self-test with the first-stage check (22 December, other programs using 41% of a CPU) | real: 10.50 W (10.32 to 10.73), pausing cut the loop's CPU use by 100% of one CPU. placebo: 0.07 W (-0.24 to 0.33). Both pass |
 | `lockin --throttle 50` on a busy loop, 30 s | limiting cut the loop's CPU use by 49% of one CPU (F about 10,000); predicted saving 4.72 W (2.09 to 7.26), too wide to use from a 30 s run |
 | `verify` on a busy Python loop, 6 pairs | 13.21 W (12.98 to 13.43), consistent with the earlier pilot's 13.3 W |
-| `verify` in the recorded demo, 5 pairs of 8 s | 7.82 W (5.59 to 9.96). Short blocks give a wider interval, as expected |
+| `verify` in the recorded demo, 6 pairs of 8 s (22 December) | 10.85 W (8.17 to 13.53). Short blocks give a wider interval, and the power limit moved between 15 and 19 W during the run |
 
 The first self-test attempt failed (0.33 W). The busy loop had been pinned to the hyperthread sibling of a core that another program was using, so pausing it freed little. The fix was to stop pinning, and to warn when other programs are using the CPU.
 
