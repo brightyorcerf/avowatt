@@ -31,3 +31,32 @@ Mean power without the action 9.95 W, power limit (PL1) 10.0 W: power-limited.
 Measured: package power from RAPL. Holds for this machine and this moment's workload.
 Saved to /tmp/tmp.bvJj9nM5bV/state/effects.json; avowatt advise will use it.
 
+# 2026-12-22 04:40:15 avowatt avowatt 0.4.1, kernel 5.15.0-1115-intel-iotg, on mains: 1, original PL1 19 W, 3 repeats, 60 s blocks
+# busiest other processes: displacement.sh 5.0%; kube-apiserver 3.4%; claude 2.4%; 
+## repeat 1, PL1 28 W
+Pausing avowatt-exp2 (pid 100885) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 100885)
+Predicted change in package power: saving +4.70 W (95% interval +3.92 to +5.49 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 221372, strong)
+  that is 4.7 W per CPU of the target's own work
+Not used: the CPU was at its power limit, where other programs take up the power this frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid 100885
+Measuring pausing avowatt-exp2 (pid 100885) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt: measurement stopped: No such process (os error 3) (the process may have exited)
+## repeat 1, PL1 10 W
+avowatt: won't act on pid 100885: no such process
+avowatt: won't act on pid 100885: no such process
+## repeat 2, PL1 10 W
+avowatt: won't act on pid 100885: no such process
+avowatt: won't act on pid 100885: no such process
+## repeat 2, PL1 28 W
+avowatt: won't act on pid 100885: no such process
+avowatt: won't act on pid 100885: no such process
+## repeat 3, PL1 28 W
+avowatt: won't act on pid 100885: no such process
+avowatt: won't act on pid 100885: no such process
+## repeat 3, PL1 10 W
+avowatt: won't act on pid 100885: no such process
+avowatt: won't act on pid 100885: no such process
+
+# the run above used a longer version of displacement.sh (3 repeats of 60 s blocks), and was stopped by hand after the first lockin: PL1 fell from 28 W to 15 to 19 W within seconds, most likely lowered by thermald (see displacement_trace.csv), so the 28 W setting had no headroom. Replaced by corunner.sh.

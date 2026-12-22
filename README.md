@@ -3,9 +3,9 @@
 avowatt is a Linux profiler that shows you which processes use the most CPU, memory, disk, and energy, suggests what to do about it, and then does something most profilers never do: it checks whether its own advice is right.
 
 ```
-$ sudo avowatt verify --pid 16597
-Change in CPU package power: saving +13.21 W (95% interval +12.98 to +13.43 W, n=6)
-Pausing it lowered package power.
+$ sudo avowatt verify --pid 102309
+Change in CPU package power: saving +11.21 W (95% interval +11.10 to +11.31 W, n=6)
+Pausing lowered package power.
 ```
 
 ## See it
@@ -34,7 +34,7 @@ Switchback (`avowatt verify`) alternates blocks with and without the pause, in r
 
 Lock-in (`avowatt lockin`) borrows a trick from physics labs. A lock-in amplifier can pull out a signal far weaker than the noise around it, as long as you know the exact rhythm the signal follows. avowatt pauses the process in a pseudo-random rhythm of quarter-second slots (a 9-bit sequence that only repeats after 511 steps), then asks how much of the power line moves in step with that rhythm. Anything that doesn't move in step is, by construction, someone else's noise.
 
-Both modes report a 95% confidence interval, and the self-test also runs a placebo: the same rhythm with no actual pausing. If the placebo ever "finds" an effect, the method is broken, and avowatt says so.
+Both modes report a 95% confidence interval, and the self-test also runs a placebo: the same rhythm with no actual pausing. The placebo should find nothing, and its interval has to be narrow enough that finding nothing means something. A correct method still fails that check about one time in twenty, so if it fails, run it again before you worry.
 
 ## What I found on my own laptop
 
@@ -59,34 +59,39 @@ To check that this really is the cause, I locked every core to one speed and ran
 | 51% | -0.06 W | 3.31 W |
 | 71% | 0.00 W | 4.73 W |
 
-At a fixed 3 GHz, every unit of CPU costs the same 6.5 W per full core, and the jump disappears. So CPU-time attribution is right within one gear and wrong across gears. A process that nudges your CPU into a higher gear gets charged like any other, while it's responsible for far more of the bill.
+At a fixed 3 GHz, this program's saving was proportional to its CPU time from 41% to 71%, about 6.5 W per full core, and the jump disappears. So splitting by CPU time worked for this loop at that one speed, and failed badly once the speed changed. (At 1.4 GHz the savings were too small to tell.) A process that nudges your CPU into a higher gear gets charged like any other, while it's responsible for far more of the bill.
 
-This is one machine, one kind of test program, and one run per setting, so treat it as a strong hint rather than a law. The full method, the raw data, and the caveats are in [docs/energy-methodology.md](docs/energy-methodology.md).
+This is one machine, one kind of test program, and one run per setting, so treat it as a strong hint rather than a law. The full method, the raw output, and the caveats are in [docs/energy-methodology.md](docs/energy-methodology.md).
 
-### Pausing a process can save nothing at all
+### Most of the saving can disappear
 
-The second surprise came from running two busy programs at once. I paused one of them and measured what that saved, once with the power limit set high (28 W) and once set low (10 W):
+The second surprise came from running two busy programs at once. I took one busy loop and measured what pausing it saves, first when it had the laptop to itself, then with a second busy loop running next to it. Three rounds, 60-second blocks:
 
-| Power limit | Lock-in predicted | Verify measured |
+| Round | Alone | Next to another busy loop |
 |---|---:|---:|
-| 28 W, plenty of room | 1.73 W | 0.22 W, could be zero |
-| 10 W, tight | 0.94 W | -0.01 W |
+| 1 | not used, see below | 1.25 W |
+| 2 | 11.21 W | 1.83 W |
+| 3 | 11.20 W | 1.26 W |
 
-Pausing it saved basically nothing, both times. The other program sped up into the freed budget, like cars filling a lane the moment it opens. I expected that at the tight limit. I did not expect it at 28 W, where the chip was drawing about 18 W and the limit wasn't even close. My guess is that heat or the turbo limits were the real ceiling, but I didn't record temperature or clock speed, so for now it's an open question.
+Same program, same pause, and about 87% of the saving is gone.
 
-The fast method, lock-in, missed it completely and predicted a saving every time. Its quarter-second rhythm is quicker than the chip's power management, so it sees the saving in the instant before the other program grabs it. That's why avowatt now warns that lock-in predictions can be too optimistic, and refuses to save one taken at the power limit. Verify, with its slower 20-second blocks, sees what actually lasts.
+The reason is almost silly once you see it. My laptop holds the chip to 15 W when it's hot. One busy loop already draws 13.9 W all by itself. So when two loops run, the chip isn't drawing twice as much, it's drawing 15 W, because that's all it's allowed. Take one loop away and the other goes right back to needing nearly the whole budget. "Stop the top process" sounds like it should save half. It saves about a tenth.
 
-One run each, on one laptop, with a browser open in the background. The script is `experiments/m1/displacement.sh` if you want to try it on yours.
+(I didn't measure how fast the second loop ran, so "it used the freed power" is the likely story and not a proven one. The missing number in round 1 is there because a software build ran on the laptop during that measurement and spoiled it.)
+
+The fast method, lock-in, gets the first case right: it predicted 11.4 W alone. Next to the other loop it read about 0.9 W too high in all three rounds. Its quarter-second rhythm is quicker than the chip's power management, so my guess is that it catches the dip before the power gets reused. That's why avowatt warns that lock-in predictions can be too optimistic, and refuses to save one taken at the power limit.
+
+The script is `experiments/m1/corunner.sh` if you want to try it on yours. An earlier try, which compared a high and a low power limit instead, is in the report along with why its high-limit half didn't work.
 
 ## Fun facts I picked up along the way
 
 - Your CPU keeps a running energy total in microjoules, and the counter wraps around. On my laptop it rolls over after about 262,000 joules, which is every few hours under load. avowatt handles the wrap, and it also notices when the machine was suspended, so a nap doesn't look like a 2,000-watt spike.
 - Reading that counter needs root on modern kernels. In 2020, researchers showed that watching energy readings closely enough could leak cryptographic keys from other programs (the Platypus attack, CVE-2020-8694). Power is information.
-- My laptop's power limit changed by itself while I was measuring: 19 W on battery, then 15 W a few minutes later on mains power. So avowatt reads the limit every time instead of trusting what it saw earlier.
+- My laptop's power limit moves by itself. I set it to 28 W, and 8 seconds later, with the chip at 88 °C, it read 17 W. The likely culprit is thermald, the service that keeps laptops from cooking. So avowatt reads the limit all the way through a measurement instead of trusting one look.
 - Under full load this laptop reaches 92 °C in about 10 seconds and throttles on heat before it ever reaches its power limit.
 - A process can put almost any character in its name, including parentheses and terminal escape codes. That's why avowatt reads `/proc/<pid>/stat` from the last `)`, and why it cleans every name before printing it.
 - Process IDs get reused. If you look up PID 4242 and the original exits before you pause it, you might pause a stranger. avowatt holds a pidfd, a handle to that exact process, so a pause can never land on the wrong one.
-- If avowatt crashed while a process was paused, that process could stay frozen forever. So a tiny watchdog process waits next to it, and its only job is to resume the target the moment avowatt disappears, even after `kill -9`. There's a test that does exactly that.
+- If avowatt crashed while a process was paused, that process could stay frozen forever. So a tiny watchdog process waits next to it, and its only job is to resume the target the moment avowatt disappears, even after `kill -9`. There's a test that does exactly that. (Ctrl-Z was a sneakier version of the same bug: avowatt would be frozen, not dead, so the watchdog kept waiting. Now it ignores Ctrl-Z while it measures.)
 
 ## What it does
 
@@ -98,6 +103,7 @@ One run each, on one laptop, with a browser open in the background. The script i
 | `avowatt verify --pid N` | What pausing process N really saves, with a confidence interval |
 | `avowatt lockin --pid N` | A faster estimate of the same thing, plus a check that pausing really changed what the process was doing |
 | `... --throttle 50` | Add to either of the two above to measure limiting the process to half a CPU instead of pausing it |
+| `... --out run.json` | Add to either one to save every single reading, with the power limit and temperature it was taken at |
 | `avowatt lockin selftest` | A two-minute check that the method works on your machine |
 | `avowatt calibrate --idle` | Measures your machine's idle power, so per-process numbers mean something |
 | `avowatt doctor` | What your machine and your user can measure |
@@ -115,14 +121,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.4.1_amd64.deb
+sudo apt install ./avowatt_0.4.2_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.4.1_amd64.deb
+sudo apt install ./target/avowatt_0.4.2_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
@@ -155,7 +161,7 @@ If you'd rather not use sudo on a laptop only you use, the `.deb` has an opt-in 
 
 - `crates/avowatt-core` is a library with no UI: sampling, energy accounting, advice, the pause machinery, and the statistics.
 - `crates/avowatt` is the command-line tool and the live view.
-- `experiments/m0` holds the experiments and their raw results.
+- `experiments` holds the experiment scripts and their output.
 - `docs/architecture.md` is the design and the research plan. `docs/energy-methodology.md` explains how the numbers are made.
 
 To work on it:
@@ -166,13 +172,13 @@ make lint      # rustfmt and clippy
 make release   # .deb, tarball, a software bill of materials, and SHA256SUMS in target/dist
 ```
 
-Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.1_amd64.deb --repo brightyorcerf/avowatt`.
+Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.2_amd64.deb --repo brightyorcerf/avowatt`.
 
 The full write-up, with the method, the results and what I did not manage to test, is in [docs/report.md](docs/report.md).
 
 ## Where this is going
 
-The next question is the one I find most interesting: when does stopping a process actually save energy, and when does something else just eat the savings? The small run above says "often not", but one run proves little. Answering it properly means repeating each setting many times, recording temperature and clock speed, and comparing against the "kill the top CPU process" advice every other tool gives. That takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
+The next question is the one I find most interesting: when does stopping a process actually save energy, and when does something else just eat the savings? The runs above give one clear case, on one laptop, with one kind of program. Answering it properly means many kinds of programs and power limits, measuring how fast the other program runs, and comparing against the "kill the top CPU process" advice every other tool gives. That takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
 
 ## License
 

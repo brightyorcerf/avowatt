@@ -1,4 +1,4 @@
-.TH AVOWATT 1 "December 2026" "avowatt 0.4.1" "User Commands"
+.TH AVOWATT 1 "December 2026" "avowatt 0.4.2" "User Commands"
 .SH NAME
 avowatt \- find which processes use the most CPU, memory, disk and energy, and test what stopping them saves
 .SH SYNOPSIS
@@ -14,10 +14,10 @@ avowatt \- find which processes use the most CPU, memory, disk and energy, and t
 .B avowatt doctor
 .br
 .B avowatt verify
-\fB\-\-pid\fR \fIPID\fR [\fB\-\-throttle\fR \fIPERCENT\fR] [\fB\-\-pairs\fR \fIN\fR] [\fB\-\-block\fR \fIS\fR] [\fB\-\-discard\fR \fIS\fR] [\fB\-\-seed\fR \fIN\fR]
+\fB\-\-pid\fR \fIPID\fR [\fB\-\-throttle\fR \fIPERCENT\fR] [\fB\-\-pairs\fR \fIN\fR] [\fB\-\-block\fR \fIS\fR] [\fB\-\-discard\fR \fIS\fR] [\fB\-\-seed\fR \fIN\fR] [\fB\-\-out\fR \fIFILE\fR]
 .br
 .B avowatt lockin
-\fB\-\-pid\fR \fIPID\fR [\fB\-\-throttle\fR \fIPERCENT\fR] [\fB\-\-seconds\fR \fIN\fR] [\fB\-\-slot\-ms\fR \fIN\fR] [\fB\-\-seed\fR \fIN\fR]
+\fB\-\-pid\fR \fIPID\fR [\fB\-\-throttle\fR \fIPERCENT\fR] [\fB\-\-seconds\fR \fIN\fR] [\fB\-\-slot\-ms\fR \fIN\fR] [\fB\-\-seed\fR \fIN\fR] [\fB\-\-out\fR \fIFILE\fR]
 .br
 .B avowatt lockin selftest
 .br
@@ -82,14 +82,15 @@ paused and running slots (the "first stage", an F statistic with a bar of 10). W
 stage it also prints the watts saved per CPU of the process's own work. A weak first stage does not
 reject the saving: the pause is randomized, so its effect is valid even when it works through other
 processes, such as a compositor drawing for a paused app.
-A prediction made while the CPU was at its power limit is not saved: there, other programs take up
-the freed power within seconds, faster than lock-in's slots can see. In tests with a second busy
-program running, lock-in predicted savings of about 1 to 1.7 W that \fBverify\fR measured as zero,
-even below the limit, so treat any lock-in prediction as an upper bound until \fBverify\fR confirms it.
+A prediction made while the CPU was at its power limit is not saved. In tests at the limit with a
+second busy program running, lock-in read about 1 W higher than \fBverify\fR every time, so confirm a
+prediction with \fBverify\fR when other programs are busy. The limit is read throughout the run, and the
+lowest value counts. A run needs at least 60 slots.
 .TP
 .B lockin selftest
 Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.
-Passes if the real effect is resolved within \(+-20% and the placebo interval includes zero.
+Passes if the real effect is resolved within \(+-20% and the placebo interval includes zero and is no wider than that.
+About 1 run in 20 fails by chance.
 .TP
 .B calibrate \-\-idle
 Measure idle package power. Saved as the baseline for the current power source (mains or battery)
@@ -125,7 +126,8 @@ Also treat program \fINAME\fR as a job that finishes on its own.
 .TP
 \fB\-\-pid\fR \fIPID\fR
 The process to act on. It must belong to you. avowatt refuses itself, the processes that started
-it, kernel threads, and desktop or system processes whose pause could freeze the machine.
+it, kernel threads, processes that are already stopped, and desktop or system processes whose pause
+could freeze the machine.
 .TP
 \fB\-\-throttle\fR \fIPERCENT\fR
 For \fBverify\fR and \fBlockin\fR: instead of pausing the process, limit it to \fIPERCENT\fR of one
@@ -142,9 +144,17 @@ For \fBlockin\fR: slot length in milliseconds (default 250).
 .TP
 \fB\-\-seed\fR \fIN\fR
 Seed for the random pattern, to repeat a run exactly.
+.TP
+\fB\-\-out\fR \fIFILE\fR
+For \fBverify\fR and \fBlockin\fR: save every block or slot as JSON, in the order measured, with the
+power limit and package temperature it was taken at, plus the seed, settings, kernel and avowatt
+commit. An existing file is never overwritten. The file contains the process name.
 .SH SAFETY
 Pausing uses a pidfd, so a signal never reaches a different process that reuses the PID. A separate
-watchdog process resumes the target if avowatt exits for any reason, including SIGKILL. With
+watchdog process resumes the target if avowatt exits for any reason, including SIGKILL. avowatt
+ignores Ctrl-Z while measuring, because a stopped avowatt could not resume the target; use Ctrl-C to
+stop early. (SIGSTOP cannot be ignored.) Pausing the foreground job of a terminal hands that terminal
+back to its shell, and avowatt can't undo that, so it warns first. With
 \fB\-\-throttle\fR the watchdog instead lifts the limit and moves the process back to its own
 cgroup (or, if that cgroup has gone, its nearest parent). While limited, the process is outside its
 session's cgroup, so that cgroup's memory and other limits don't apply to it.
