@@ -76,24 +76,12 @@ impl experiment::Action for Act {
     }
 }
 
-struct How {
-    act: Act,
-    /// "pausing", or "limiting it to 50% of a CPU".
-    verb: String,
-    /// How the result is filed, so pause and limit results are kept apart.
-    key: String,
-}
-
-fn how(target: Target, o: &Options) -> Result<How, String> {
+fn act(target: Target, o: &Options) -> Result<Act, String> {
     match o.throttle {
-        None => Ok(How {
-            act: Act::Pause(
-                Pause::new(target, &actuator::self_watchdog())
-                    .map_err(|e| format!("can't start the watchdog: {e}"))?,
-            ),
-            verb: "pausing".into(),
-            key: "pause".into(),
-        }),
+        None => Ok(Act::Pause(
+            Pause::new(target, &actuator::self_watchdog())
+                .map_err(|e| format!("can't start the watchdog: {e}"))?,
+        )),
         Some(percent) => {
             if sys::effective_uid() != 0 {
                 return Err("--throttle moves the process into a cgroup of its own, which needs root: run with sudo".into());
@@ -105,12 +93,24 @@ fn how(target: Target, o: &Options) -> Result<How, String> {
                 &actuator::self_cgroup_watchdog(),
             )
             .map_err(|e| format!("can't limit the process with cgroup cpu.max: {e}"))?;
-            Ok(How {
-                act: Act::Throttle(t),
-                verb: format!("limiting it to {percent}% of a CPU"),
-                key: format!("limit to {percent}% of a CPU"),
-            })
+            Ok(Act::Throttle(t))
         }
+    }
+}
+
+/// "pausing", or "limiting it to 50% of a CPU".
+fn verb(o: &Options) -> String {
+    match o.throttle {
+        None => "pausing".into(),
+        Some(p) => format!("limiting it to {p}% of a CPU"),
+    }
+}
+
+/// How a result is filed, so pause and limit results are kept apart.
+fn action_key(o: &Options) -> String {
+    match o.throttle {
+        None => "pause".into(),
+        Some(p) => format!("limit to {p}% of a CPU"),
     }
 }
 
@@ -172,7 +172,7 @@ pub fn verify(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let minutes = (o.pairs as u64 * 2 * o.block) as f64 / 60.0;
-    let mut how = how(target, o)?;
+    let mut act = act(target, o)?;
     eprintln!(
         "Measuring {} in {} random pairs of {}s blocks with and without it, about {minutes:.0} min.\n\
          The first {}s of every block are discarded. It is undone at the end, or if avowatt stops.",
@@ -194,15 +194,15 @@ pub fn verify(o: &Options) -> Result<(), String> {
     view(&[], o.pairs);
     let result = experiment::switchback(
         &mut meter,
-        &mut how.act,
+        &mut act,
         o.pairs,
         Duration::from_secs(o.block),
         Duration::from_secs(o.discard),
         seed,
         &mut view,
     );
-    let How { act, verb, key } = how;
     drop(act);
+    let verb = verb(o);
     let r =
         result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
     let e = r.estimate.ok_or("not enough data")?;
@@ -226,7 +226,7 @@ pub fn verify(o: &Options) -> Result<(), String> {
     println!(
         "Measured: package power from RAPL. Holds for this machine and this moment's workload."
     );
-    save(&raw_name, Method::Verify, &key, e);
+    save(&raw_name, Method::Verify, &action_key(o), e);
     Ok(())
 }
 
@@ -269,7 +269,7 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let slots = (o.seconds * 1000 / o.slot_ms) as usize;
-    let mut how = how(target, o)?;
+    let mut act = act(target, o)?;
     eprintln!(
         "{} in a random pattern of {}ms slots for {}s.",
         capital(&acting_on(o, &format!("{name} (pid {pid})"))),
@@ -279,15 +279,15 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     let seed = seed(o);
     let result = experiment::lockin(
         &mut meter,
-        &mut how.act,
+        &mut act,
         slots,
         Duration::from_millis(o.slot_ms),
         SETTLE,
         seed,
         &mut lockin_view(&name, slots, o.slot_ms, seed),
     );
-    let How { act, verb, key } = how;
     drop(act);
+    let verb = verb(o);
     let r =
         result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
     println!(
@@ -305,9 +305,10 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     let mean = (!running.is_empty()).then(|| running.iter().sum::<f64>() / running.len() as f64);
     let pl1 = limits::effective_pl1(&limits::read(&crate::powercap()));
     if limits::regime(mean, pl1) == limits::Regime::Binding {
-        // Pilot, 22 December 2026: at the limit, lock-in predicted 1.43 W for pausing a busy
-        // loop and switchback measured -0.05 W. Quarter-second slots are faster than the power
-        // controller, which hands the freed budget to other processes over seconds.
+        // experiments/m1, 22 December 2026: with a busy co-runner at a 10 W limit, lock-in
+        // predicted 0.94 W for pausing a busy loop and switchback measured -0.01 W. Quarter-second
+        // slots are faster than the power controller, which hands the freed budget to other
+        // processes over seconds.
         println!(
             "Not used: the CPU was at its power limit, where other programs take up the power this \
              frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid {pid}"
@@ -317,12 +318,13 @@ pub fn lockin(o: &Options) -> Result<(), String> {
             .throttle
             .map_or_else(String::new, |p| format!(" --throttle {p}"));
         println!(
-            "Precise enough to use as a prediction. Confirm with: sudo avowatt verify --pid {pid}{flag}"
+            "Precise enough to use as a prediction. It can overstate the saving when other busy \
+             programs take up the power this frees, so confirm with: sudo avowatt verify --pid {pid}{flag}"
         );
         save(
             &raw_name,
             Method::Lockin,
-            &key,
+            &action_key(o),
             r.estimate.expect("usable implies an estimate"),
         );
     } else {

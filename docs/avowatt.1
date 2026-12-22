@@ -1,4 +1,4 @@
-.TH AVOWATT 1 "December 2026" "avowatt 0.4.0" "User Commands"
+.TH AVOWATT 1 "December 2026" "avowatt 0.4.1" "User Commands"
 .SH NAME
 avowatt \- find which processes use the most CPU, memory, disk and energy, and test what stopping them saves
 .SH SYNOPSIS
@@ -60,8 +60,10 @@ A process using under 10% of a CPU that wakes up 100 or more times a second is a
 worst), as a heuristic: avowatt cannot measure what the wakeups cost.
 .TP
 .B doctor
-Show what this machine and user can measure: energy access, power limits, power source, I/O
-visibility, pidfd support.
+Show what this machine and user can measure: energy access, the RAPL zones, power limits, power
+source, I/O visibility, pidfd support. With read access it also reads the platform (psys) counter
+against the package for a second: a platform reading below the package can't be real, and is
+reported as such.
 .TP
 .B verify
 Switchback test: alternate blocks with and without pausing \fIPID\fR, in random order within each
@@ -81,8 +83,9 @@ stage it also prints the watts saved per CPU of the process's own work. A weak f
 reject the saving: the pause is randomized, so its effect is valid even when it works through other
 processes, such as a compositor drawing for a paused app.
 A prediction made while the CPU was at its power limit is not saved: there, other programs take up
-the freed power within seconds, faster than lock-in's slots can see, and in a test lock-in predicted
-a saving that \fBverify\fR measured as zero.
+the freed power within seconds, faster than lock-in's slots can see. In tests with a second busy
+program running, lock-in predicted savings of about 1 to 1.7 W that \fBverify\fR measured as zero,
+even below the limit, so treat any lock-in prediction as an upper bound until \fBverify\fR confirms it.
 .TP
 .B lockin selftest
 Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.

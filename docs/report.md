@@ -157,18 +157,32 @@ Going from 41% to 51% of a CPU raised the saving about 17 times, where splitting
 
 That is about 6.5 W per CPU at 3 GHz, at every load. So splitting by CPU time is right at one frequency and wrong across frequencies: a process that pushes the CPU into a higher speed is charged the same per CPU-second as one that doesn't, though it causes far more power. This is the main finding, and it is a direct reason to measure instead of trusting a share.
 
-### 5.3 Pilot: does lock-in predict what verify measures?
+### 5.3 Does lock-in predict what verify measures?
 
-The design treats lock-in only as a fast predictor, to be checked against switchback (experiment E2). A first, small version of that check ran on 22 December, on one busy loop, while a browser kept the laptop at its power limit (14.94 W against a 15 W limit):
+The design treats lock-in only as a fast predictor, to be checked against switchback (experiment E2). Two small versions of that check ran on 22 December, each comparing a 60 s lock-in run with a switchback run of 6 pairs of 20 s blocks on the same busy loop.
 
-| Action | Lock-in prediction, 60 s | Switchback outcome, 6 pairs of 20 s |
+The first was an accident. A browser and a stray busy loop left over from an earlier test (my mistake, found later) kept the laptop at its 15 W limit:
+
+| Action | Lock-in prediction | Switchback outcome |
 |---|---:|---:|
-| Pause | 1.43 W (0.67 to 1.87), first stage strong | -0.05 W (-0.06 to -0.04) |
-| Limit to 50% of a CPU | 0.17 W (-0.19 to 0.40), first stage strong | 0.01 W (-0.01 to 0.03) |
+| Pause | 1.43 W (0.67 to 1.87) | -0.05 W (-0.06 to -0.04) |
+| Limit to 50% of a CPU | 0.17 W (-0.19 to 0.40) | 0.01 W (-0.01 to 0.03) |
 
-At the limit, pausing saved nothing: the browser took the freed power budget, which is the displacement effect hypothesis H1 is about. Lock-in still saw a saving, because its quarter-second slots are faster than the chip's power controller, which hands the budget to other programs over a few seconds. So at a binding limit lock-in over-predicted. Since this run, `avowatt lockin` refuses to save a prediction made at the power limit and points to `verify` instead.
+The second was controlled (`experiments/m1/displacement.sh`, raw output in `displacement_result.txt`). A target loop and a co-runner loop ran together, with the power limit set first to 28 W, then to 10 W. A browser was also using about a third of a CPU.
 
-This is one run on one machine, so it is a reason for the rule, not proof of a general law. Both actions changed the loop's own CPU use as intended (by 100% and 49% of a CPU), so the gap is in power, not in the action.
+| Power limit | Mean power | Lock-in prediction | Switchback outcome |
+|---|---:|---:|---:|
+| 28 W (headroom) | 17.7 W | 1.73 W (1.01 to 2.48) | 0.22 W (-0.82 to 1.01) |
+| 10 W (binding) | 9.95 W | 0.94 W (0.70 to 1.22) | -0.01 W (-0.09 to 0.08) |
+
+In every comparison pausing the target saved little or nothing over 20 s blocks: the co-runner took up the freed power. That is the displacement effect hypothesis H1 is about. What surprised me is that it also happened at 28 W, when the power limit was nowhere near binding. My guess is that another budget was binding instead, such as temperature or the turbo frequency limits for several busy cores (this laptop reached 92 C under full load before reaching a 19 W limit), but temperature and frequency were not recorded, so this is unexplained.
+
+Lock-in predicted a larger saving than switchback measured, in all three comparisons with a busy co-runner. Its quarter-second slots are faster than the chip's power management, which hands the freed budget to other programs over seconds, so lock-in sees a saving that does not last. Two changes followed:
+
+- `avowatt lockin` refuses to save a prediction made at the power limit and points to `verify`.
+- Every saved prediction now comes with a warning that it can overstate the saving when other busy programs can use the freed power. The advisor already labels lock-in numbers "predicted, not verified".
+
+These are single runs on one machine with a browser running, so they are reasons for caution, not general results. The full experiments in the design (E1, E2) would record temperature and frequency and repeat each setting.
 
 ### 5.4 Other observations
 
@@ -176,12 +190,13 @@ This is one run on one machine, so it is a reason for the rule, not proof of a g
 - Under full load the laptop reached 92 C before reaching its 19 W limit.
 - The firmware changed the power limit on its own (19 W on battery, 15 W a few minutes later on mains), so avowatt reads the limit again for every summary.
 - With the limit set to 10 W, power settled at 9.93 W, so the power-limit experiments in the design are possible.
+- The platform (psys) energy counter, which should cover the whole laptop and so read more than the CPU package, read 0.44 W while the package drew 14.77 W, and barely moved under extra load. The firmware exposes the counter without feeding it real data. The zone shows as "disabled", but that flag only says its power limit is not enforced; switching it on would cap the laptop's power, not fix the counter. `avowatt doctor` now compares the two counters for a second and reports a platform reading lower than the package as not real.
 
 ## 6. Testing, packaging, distribution
 
 ### 6.1 Testing
 
-93 automated tests pass (64 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
+95 automated tests pass (66 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
 
 - parsers fed hostile input (process names with brackets and spaces, truncated files);
 - the statistics, checked against effects planted in a simulated world, with a placebo that must find nothing;
@@ -211,7 +226,7 @@ The main program has no special capabilities. Energy needs read access to the RA
 
 ## 8. Future work
 
-The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone where a machine enables it, a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
+The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone on machines whose firmware feeds it (`doctor` tells which), a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
 
 ## References
 

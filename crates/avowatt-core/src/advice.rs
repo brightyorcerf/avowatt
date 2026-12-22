@@ -82,8 +82,11 @@ fn interval(e: &Effect) -> String {
         x.lo_w,
         x.hi_w,
         match e.action.as_str() {
-            "pause" => "pausing it",
-            other => other,
+            "pause" => "pausing it".to_string(),
+            other => other.strip_prefix("limit to ").map_or_else(
+                || other.to_string(),
+                |rest| format!("limiting it to {rest}")
+            ),
         },
         age(crate::store::now().saturating_sub(e.measured_at))
     )
@@ -269,6 +272,24 @@ mod tests {
         assert!(predicted[0].evidence.contains("not verified"));
         assert!(share[0].evidence.contains("50% of CPU package energy"));
         assert!(verified[0].rank > predicted[0].rank && predicted[0].rank > share[0].rank);
+    }
+
+    #[test]
+    fn evidence_names_the_action_that_was_measured() {
+        let mut limited = effect(Method::Verify, 2.0);
+        limited.action = "limit to 50% of a CPU".into();
+        let evidence = |e: &Effect| {
+            advise(&Observed {
+                cpu_percent: 90.0,
+                verified: Some(e),
+                ..Default::default()
+            })[0]
+                .evidence
+                .clone()
+        };
+        assert!(evidence(&effect(Method::Verify, 2.0)).contains("by pausing it,"));
+        let text = evidence(&limited);
+        assert!(text.contains("by limiting it to 50% of a CPU,"), "{text}");
     }
 
     #[test]

@@ -14,6 +14,40 @@ fn watts(w: Option<f64>) -> String {
     w.map_or("unreadable (root only)".into(), |w| format!("{w:.1} W"))
 }
 
+/// Reads the psys counter against the packages for a second, if both are readable, and says
+/// whether its numbers can be real.
+fn platform_check(cap: &Path, packages: &[rapl::Domain]) -> Option<String> {
+    let psys = rapl::platform(cap)?;
+    let read = || -> Option<(u64, Vec<u64>)> {
+        Some((
+            psys.read_uj().ok()?,
+            packages
+                .iter()
+                .map(|d| d.read_uj().ok())
+                .collect::<Option<_>>()?,
+        ))
+    };
+    let (Some(before), true) = (read(), !packages.is_empty()) else {
+        return Some("psys counter present (root-only, not checked)".into());
+    };
+    std::thread::sleep(std::time::Duration::from_secs(1));
+    let after = read()?;
+    let platform_w = psys.delta_joules(before.0, after.0);
+    let packages_w: f64 = packages
+        .iter()
+        .zip(before.1.iter().zip(&after.1))
+        .map(|(d, (&a, &b))| d.delta_joules(a, b))
+        .sum();
+    Some(if rapl::platform_plausible(platform_w, packages_w) {
+        format!("psys reads {platform_w:.1} W with the package at {packages_w:.1} W (not used yet)")
+    } else {
+        format!(
+            "psys reads {platform_w:.2} W but the package alone draws {packages_w:.1} W, so the \
+             firmware isn't feeding it real data; avowatt ignores it"
+        )
+    })
+}
+
 pub fn report(proc_root: &Path, sys_root: &Path) -> String {
     let mut out = String::new();
     let mut line = |label: &str, value: String| {
@@ -75,9 +109,12 @@ pub fn report(proc_root: &Path, sys_root: &Path) -> String {
         }
     };
     line("package energy", energy);
+    if let Some(note) = platform_check(&cap, &domains) {
+        line("platform energy", note);
+    }
     for z in rapl::topology(&cap) {
         let state = match z.enabled {
-            Some(false) => ", disabled on this machine",
+            Some(false) => ", its power limit is off (energy is counted separately)",
             _ => "",
         };
         line(
