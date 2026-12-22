@@ -8,7 +8,7 @@ The assignment was to build a Linux tool that identifies which processes consume
 
 avowatt does all of that, and adds one thing most such tools skip: it can check whether its own advice is right. When it says "stop this process to save power", it can pause that process in a controlled, randomized way and measure what the CPU actually does.
 
-What exists today (version 0.4.2):
+What exists today (version 0.4.3):
 
 | Part | What it does |
 |---|---|

@@ -121,14 +121,14 @@ A few rules avowatt follows everywhere:
 You need Linux 5.3 or later. On Debian or Ubuntu, download the `.deb` from the [releases page](https://github.com/brightyorcerf/avowatt/releases) and run:
 
 ```
-sudo apt install ./avowatt_0.4.2_amd64.deb
+sudo apt install ./avowatt_0.4.3_amd64.deb
 ```
 
 To build it yourself, you need a stable Rust toolchain:
 
 ```
 packaging/build-deb.sh
-sudo apt install ./target/avowatt_0.4.2_amd64.deb
+sudo apt install ./target/avowatt_0.4.3_amd64.deb
 ```
 
 Or run `cargo build --release` and use `target/release/avowatt`.
@@ -172,7 +172,7 @@ make lint      # rustfmt and clippy
 make release   # .deb, tarball, a software bill of materials, and SHA256SUMS in target/dist
 ```
 
-Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.2_amd64.deb --repo brightyorcerf/avowatt`.
+Releases are built by GitHub Actions from a version tag, and every file is signed with a keyless Sigstore attestation that ties it to that build. To check a download: `gh attestation verify avowatt_0.4.3_amd64.deb --repo brightyorcerf/avowatt`.
 
 The full write-up, with the method, the results and what I did not manage to test, is in [docs/report.md](docs/report.md).
 
