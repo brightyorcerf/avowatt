@@ -227,15 +227,34 @@ mod tests {
     }
 
     #[test]
-    fn counts_switches_across_threads_and_refuses_a_replaced_process() {
-        let me = sample_process(Path::new("/proc"), std::process::id()).unwrap();
-        let before = voluntary_switches(Path::new("/proc"), me.pid, me.start_time).unwrap();
-        for _ in 0..20 {
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    fn counts_switches_of_another_process_and_refuses_a_replaced_one() {
+        use std::time::Duration;
+        // A separate single-threaded process: in the test process itself, other test threads
+        // exit at any moment and take their counts with them, so its total can go down.
+        // The shell waits for each `sleep` it starts, and every wait is a voluntary switch.
+        let mut child = std::process::Command::new("sh")
+            .args([
+                "-c",
+                "sleep 0.5; i=0; while [ $i -lt 30 ]; do sleep 0.01; i=$((i+1)); done; sleep 30",
+            ])
+            .spawn()
+            .unwrap();
+        let proc = Path::new("/proc");
+        std::thread::sleep(Duration::from_millis(100));
+        let shell = sample_process(proc, child.id()).unwrap();
+        let before = voluntary_switches(proc, shell.pid, shell.start_time).unwrap();
+        // Wait for the loop to finish: 0.5 s, then 30 short sleeps that take well over 0.3 s.
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        let mut after = before;
+        while after < before + 30 && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(100));
+            after = voluntary_switches(proc, shell.pid, shell.start_time).unwrap();
         }
-        let after = voluntary_switches(Path::new("/proc"), me.pid, me.start_time).unwrap();
-        assert!(after >= before + 15, "{before} -> {after}");
-        assert!(voluntary_switches(Path::new("/proc"), me.pid, me.start_time + 1).is_none());
+        let replaced = voluntary_switches(proc, shell.pid, shell.start_time + 1);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(after >= before + 30, "{before} -> {after}");
+        assert!(replaced.is_none());
     }
 
     #[test]
