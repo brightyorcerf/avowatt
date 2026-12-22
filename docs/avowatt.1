@@ -83,8 +83,9 @@ stage it also prints the watts saved per CPU of the process's own work. A weak f
 reject the saving: the pause is randomized, so its effect is valid even when it works through other
 processes, such as a compositor drawing for a paused app.
 A prediction made while the CPU was at its power limit is not saved: there, other programs take up
-the freed power within seconds, faster than lock-in's slots can see, and in a test lock-in predicted
-a saving that \fBverify\fR measured as zero.
+the freed power within seconds, faster than lock-in's slots can see. In tests with a second busy
+program running, lock-in predicted savings of about 1 to 1.7 W that \fBverify\fR measured as zero,
+even below the limit, so treat any lock-in prediction as an upper bound until \fBverify\fR confirms it.
 .TP
 .B lockin selftest
 Run lock-in on a busy loop that avowatt starts itself, then a placebo run that never pauses it.

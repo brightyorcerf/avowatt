@@ -1,0 +1,33 @@
+# 2026-12-22 04:01:17 kernel 5.15.0-1115-intel-iotg, on mains: 1, original PL1 15 W
+# busiest other processes: Isolated 33.1%; firefox 5.7%; displacement.sh 5.5%; 
+## PL1 28 W
+Pausing avowatt-exp (pid 76710) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp (pid 76710)
+Predicted change in package power: saving +1.73 W (95% interval +1.01 to +2.48 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 180508, strong)
+  that is 1.7 W per CPU of the target's own work
+Not precise enough to use (needs a positive saving with an interval within ±25% of it). Light processes need longer runs, or use avowatt verify.
+Measuring pausing avowatt-exp (pid 76710) in 6 random pairs of 20s blocks with and without it, about 4 min.
+The first 5s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp (pid 76710)
+Change in CPU package power: saving +0.22 W (95% interval -0.82 to +1.01 W, n=6)
+No change detected: the interval includes zero.
+Mean power without the action 17.69 W, power limit (PL1) 28.0 W: below power limit.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.bvJj9nM5bV/state/effects.json; avowatt advise will use it.
+## PL1 10 W
+Pausing avowatt-exp (pid 76710) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp (pid 76710)
+Predicted change in package power: saving +0.94 W (95% interval +0.70 to +1.22 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 249755, strong)
+  that is 0.9 W per CPU of the target's own work
+Not used: the CPU was at its power limit, where other programs take up the power this frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid 76710
+Measuring pausing avowatt-exp (pid 76710) in 6 random pairs of 20s blocks with and without it, about 4 min.
+The first 5s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp (pid 76710)
+Change in CPU package power: saving -0.01 W (95% interval -0.09 to +0.08 W, n=6)
+No change detected: the interval includes zero.
+Mean power without the action 9.95 W, power limit (PL1) 10.0 W: power-limited.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.bvJj9nM5bV/state/effects.json; avowatt advise will use it.
+

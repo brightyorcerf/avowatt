@@ -157,7 +157,7 @@ The full write-up, with the method, the results and what I did not manage to tes
 
 ## Where this is going
 
-The next question is the one I find most interesting. When your laptop is pinned at its power limit, pausing one process might save almost nothing, because the other processes speed up into the freed budget, like cars filling a lane the moment it opens. Testing that properly takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
+The next question is the one I find most interesting. When another busy program is running, pausing one process might save almost nothing, because the other one speeds up into the freed budget, like cars filling a lane the moment it opens. A first small run (`experiments/m1`) saw exactly that: with a second busy loop running, pausing the first saved about 0 W, both at a 10 W power limit and, more surprisingly, at 28 W, where the limit wasn't even close. The fast lock-in method missed it and predicted a saving every time, which is why avowatt now tells you to confirm its predictions with `verify`. Testing this properly takes days of measurement, and the experiments are planned in [docs/architecture.md](docs/architecture.md).
 
 ## License
 
