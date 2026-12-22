@@ -16,11 +16,6 @@ impl Rng {
         z ^ (z >> 31)
     }
 
-    /// Uniform in `0..n`. `n` must be positive.
-    pub fn below(&mut self, n: usize) -> usize {
-        (((self.next_u64() >> 32) * n as u64) >> 32) as usize
-    }
-
     pub fn coin(&mut self) -> bool {
         self.next_u64() >> 63 == 1
     }
@@ -68,13 +63,35 @@ fn mean(v: impl Iterator<Item = f64>) -> Option<f64> {
     (n > 0).then(|| sum / n as f64)
 }
 
-fn percentile_interval(mut v: Vec<f64>) -> Option<(f64, f64)> {
-    if v.is_empty() {
+/// The 97.5% point of Student's t distribution with `df` degrees of freedom: the multiplier for
+/// a two-sided 95% interval from `df + 1` numbers. Exact table to 30, then the Cornish-Fisher
+/// expansion, which is within 0.001 of the true value from there on.
+pub fn t975(df: usize) -> f64 {
+    const TABLE: [f64; 30] = [
+        12.706, 4.303, 3.182, 2.776, 2.571, 2.447, 2.365, 2.306, 2.262, 2.228, 2.201, 2.179, 2.160,
+        2.145, 2.131, 2.120, 2.110, 2.101, 2.093, 2.086, 2.080, 2.074, 2.069, 2.064, 2.060, 2.056,
+        2.052, 2.048, 2.045, 2.042,
+    ];
+    match df {
+        0 => f64::INFINITY,
+        1..=30 => TABLE[df - 1],
+        _ => {
+            let (z, d) = (1.959_964_f64, df as f64);
+            z + (z.powi(3) + z) / (4.0 * d)
+                + (5.0 * z.powi(5) + 16.0 * z.powi(3) + 3.0 * z) / (96.0 * d * d)
+        }
+    }
+}
+
+/// Mean of `v` with a Student-t 95% interval. Needs at least two values.
+fn t_interval(v: &[f64]) -> Option<(f64, f64)> {
+    let n = v.len();
+    if n < 2 {
         return None;
     }
-    v.sort_by(f64::total_cmp);
-    let at = |q: f64| v[((q * v.len() as f64) as usize).min(v.len() - 1)];
-    Some((at(0.025), at(0.975)))
+    let m = v.iter().sum::<f64>() / n as f64;
+    let var = v.iter().map(|x| (x - m).powi(2)).sum::<f64>() / (n - 1) as f64;
+    Some((m, t975(n - 1) * (var / n as f64).sqrt()))
 }
 
 /// Slots used by lock-in: the first slot and every slot right after a code change are
@@ -146,51 +163,46 @@ fn slot_saving(slots: &[(bool, f64)]) -> Option<f64> {
     Some(off - on)
 }
 
-/// Lock-in effect with a moving-block bootstrap interval (blocks of 1/8 of the run keep the
-/// slow drift from heat and frequency inside each block).
-pub fn lockin_estimate(codes: &[bool], powers: &[f64], reps: usize, seed: u64) -> Option<Estimate> {
+/// Batches lock-in's interval is built from. Fewer gives a wider t multiplier; more makes the
+/// batches short enough that slow drift in power ties neighbours together.
+const LOCKIN_BATCHES: usize = 6;
+
+/// Lock-in effect with a batch-means interval: the steady slots are cut into consecutive
+/// batches, the saving is measured in each, and the spread of those savings gives a Student-t
+/// interval. Power readings drift together (heat, frequency), so slots are not independent,
+/// but batches far enough apart nearly are. Checked by simulation in the tests: about 95% of
+/// placebo intervals cover zero, also with strongly correlated noise.
+pub fn lockin_estimate(codes: &[bool], powers: &[f64]) -> Option<Estimate> {
     let slots = steady_slots(codes, powers);
     let saving_w = slot_saving(&slots)?;
     let n = slots.len();
-    let size = (n / 8).max(1);
-    let mut rng = Rng::new(seed);
-    let mut sample = Vec::with_capacity(n + size);
-    let stats: Vec<f64> = (0..reps)
-        .filter_map(|_| {
-            sample.clear();
-            while sample.len() < n {
-                let start = rng.below(n - size + 1);
-                sample.extend_from_slice(&slots[start..start + size]);
-            }
-            slot_saving(&sample[..n])
-        })
+    let size = n / LOCKIN_BATCHES;
+    if size == 0 {
+        return None;
+    }
+    let batches: Vec<f64> = slots
+        .chunks(size)
+        .filter(|b| b.len() == size)
+        .filter_map(slot_saving)
         .collect();
-    let (lo_w, hi_w) = percentile_interval(stats)?;
+    let (_, half) = t_interval(&batches)?;
     Some(Estimate {
         saving_w,
-        lo_w,
-        hi_w,
+        lo_w: saving_w - half,
+        hi_w: saving_w + half,
         n,
     })
 }
 
-/// Mean of paired differences with a bootstrap interval over pairs.
-pub fn paired_estimate(diffs: &[f64], reps: usize, seed: u64) -> Option<Estimate> {
-    let saving_w = mean(diffs.iter().copied())?;
-    let mut rng = Rng::new(seed);
-    let stats = (0..reps)
-        .map(|_| {
-            (0..diffs.len())
-                .map(|_| diffs[rng.below(diffs.len())])
-                .sum::<f64>()
-                / diffs.len() as f64
-        })
-        .collect();
-    let (lo_w, hi_w) = percentile_interval(stats)?;
+/// Mean of paired differences with a Student-t 95% interval. A bootstrap over so few pairs
+/// (5 to 12) gives intervals that are too narrow: in simulation they covered the true value
+/// only 85 to 90% of the time.
+pub fn paired_estimate(diffs: &[f64]) -> Option<Estimate> {
+    let (saving_w, half) = t_interval(diffs)?;
     Some(Estimate {
         saving_w,
-        lo_w,
-        hi_w,
+        lo_w: saving_w - half,
+        hi_w: saving_w + half,
         n: diffs.len(),
     })
 }
@@ -238,13 +250,22 @@ mod tests {
     }
 
     #[test]
-    fn rng_is_reproducible_and_in_range() {
+    fn rng_is_reproducible_and_fair() {
         let (mut a, mut b) = (Rng::new(9), Rng::new(9));
-        for _ in 0..1000 {
-            let x = a.below(7);
-            assert_eq!(x, b.below(7));
-            assert!(x < 7);
-        }
+        let heads = (0..1000)
+            .filter(|_| {
+                let x = a.coin();
+                assert_eq!(x, b.coin());
+                x
+            })
+            .count();
+        assert!((450..550).contains(&heads), "{heads}");
+    }
+
+    fn normal(rng: &mut Rng) -> f64 {
+        let u = (rng.next_u64() as f64 + 1.0) / (u64::MAX as f64 + 2.0);
+        let v = rng.next_u64() as f64 / u64::MAX as f64;
+        (-2.0 * u.ln()).sqrt() * (2.0 * std::f64::consts::PI * v).cos()
     }
 
     fn noisy(codes: &[bool], effect: f64, seed: u64) -> Vec<f64> {
@@ -263,22 +284,57 @@ mod tests {
     #[test]
     fn recovers_a_known_effect_despite_drift_and_noise() {
         let codes = prbs(240, 5);
-        let e = lockin_estimate(&codes, &noisy(&codes, 3.0, 1), 2000, 1).unwrap();
+        let e = lockin_estimate(&codes, &noisy(&codes, 3.0, 1)).unwrap();
         assert!(e.lo_w < 3.0 && 3.0 < e.hi_w, "{e:?}");
         assert!(e.resolved(0.25), "{e:?}");
     }
 
     #[test]
     fn placebo_interval_covers_zero_about_95_percent_of_the_time() {
-        let covered = (0..200)
-            .filter(|&k| {
-                let codes = prbs(240, k);
-                lockin_estimate(&codes, &noisy(&codes, 0.0, 1000 + k), 500, k)
-                    .unwrap()
-                    .covers_zero()
-            })
-            .count();
-        assert!(covered >= 180, "covered {covered} of 200");
+        // Slot noise that drifts together (each slot keeps `phi` of the last one's noise), as
+        // heat and clock speed make it do. 400 runs: 95% coverage gives 380, and 368 is 2.8
+        // standard deviations below that.
+        for phi in [0.0_f64, 0.5] {
+            let mut rng = Rng::new(7);
+            let covered = (0..400)
+                .filter(|&k| {
+                    let codes = prbs(240, k);
+                    let mut x = 0.0;
+                    let p: Vec<f64> = codes
+                        .iter()
+                        .map(|_| {
+                            x = phi * x + (1.0 - phi * phi).sqrt() * normal(&mut rng);
+                            10.0 + x
+                        })
+                        .collect();
+                    lockin_estimate(&codes, &p).unwrap().covers_zero()
+                })
+                .count();
+            assert!(covered >= 368, "phi {phi}: covered {covered} of 400");
+        }
+    }
+
+    #[test]
+    fn switchback_interval_holds_95_percent_with_few_pairs() {
+        // The old bootstrap covered only 85% at 6 pairs.
+        let mut rng = Rng::new(3);
+        for n in [5, 6, 12] {
+            let covered = (0..400)
+                .filter(|_| {
+                    let d: Vec<f64> = (0..n).map(|_| normal(&mut rng)).collect();
+                    paired_estimate(&d).unwrap().covers_zero()
+                })
+                .count();
+            assert!(covered >= 368, "{n} pairs: covered {covered} of 400");
+        }
+    }
+
+    #[test]
+    fn t_multipliers_match_the_tables() {
+        assert_eq!(t975(5), 2.571);
+        assert!((t975(40) - 2.021).abs() < 0.001);
+        assert!((t975(120) - 1.980).abs() < 0.001);
+        assert_eq!(t975(0), f64::INFINITY);
     }
 
     #[test]
@@ -290,14 +346,16 @@ mod tests {
 
     #[test]
     fn needs_both_states() {
-        assert!(lockin_estimate(&[true; 20], &[1.0; 20], 100, 1).is_none());
-        assert!(paired_estimate(&[], 100, 1).is_none());
+        assert!(lockin_estimate(&[true; 20], &[1.0; 20]).is_none());
+        assert!(paired_estimate(&[]).is_none());
+        assert!(paired_estimate(&[1.0]).is_none(), "one pair has no spread");
     }
 
     #[test]
     fn paired_interval_brackets_the_mean() {
-        let e = paired_estimate(&[1.0, 1.2, 0.8, 1.1, 0.9, 1.0], 2000, 1).unwrap();
+        let e = paired_estimate(&[1.0, 1.2, 0.8, 1.1, 0.9, 1.0]).unwrap();
         assert!((e.saving_w - 1.0).abs() < 1e-9);
-        assert!(e.lo_w < 1.0 && e.hi_w > 1.0 && e.lo_w > 0.7 && e.hi_w < 1.3);
+        // sd 0.141, so 2.571 * 0.141 / sqrt(6) = 0.148.
+        assert!((e.half_width() - 0.148).abs() < 0.001, "{e:?}");
     }
 }

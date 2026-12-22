@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::Write;
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -228,11 +229,73 @@ fn verify_killed_mid_run_leaves_the_target_running() {
     target.wait().unwrap();
 }
 
+/// A stopped avowatt can't resume its target, and its watchdog only acts once avowatt is gone.
+#[test]
+fn ctrl_z_does_not_leave_the_target_paused() {
+    let mut target = sleeper();
+    let pid = target.id();
+    let mut v = avowatt()
+        .args(["verify", "--pid", &pid.to_string(), "--pairs", "20"])
+        .args(["--block", "2", "--discard", "1", "--seed", "1"])
+        .env("AVOWATT_POWERCAP", fake_powercap())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .process_group(0)
+        .spawn()
+        .unwrap();
+    assert!(wait_for(pid, 'T'), "verify never paused the target");
+    Command::new("kill")
+        .args(["-TSTP", &v.id().to_string()])
+        .status()
+        .unwrap();
+    let resumed = wait_for(pid, 'S');
+    v.kill().unwrap();
+    v.wait().unwrap();
+    target.kill().unwrap();
+    target.wait().unwrap();
+    assert!(resumed, "target stayed paused after Ctrl-Z");
+}
+
+#[test]
+fn advise_does_not_print_escape_codes_from_the_results_file() {
+    let mut busy = Command::new(env!("CARGO_BIN_EXE_avowatt"))
+        .arg("__spin")
+        .spawn()
+        .unwrap();
+    let dir = temp("planted-state");
+    fs::create_dir_all(&dir).unwrap();
+    let planted = serde_json::json!([{
+        "name": "avowatt", "method": "verify", "action": "limit to \u{1b}[31mX",
+        "estimate": {"saving_w": 5.0, "lo_w": 4.0, "hi_w": 6.0, "n": 6},
+        "power_source": "ac", "measured_at": 1,
+    }]);
+    let sources = ["ac", "battery"].map(|s| {
+        let mut e = planted[0].clone();
+        e["power_source"] = s.into();
+        e
+    });
+    let json = serde_json::to_vec(&sources.to_vec()).unwrap();
+    fs::write(dir.join("effects.json"), json).unwrap();
+    let o = avowatt()
+        .args(["advise", "--seconds", "2"])
+        .env("AVOWATT_STATE_DIR", &dir)
+        .output()
+        .unwrap();
+    busy.kill().unwrap();
+    busy.wait().unwrap();
+    let _ = fs::remove_dir_all(&dir);
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(out.contains("limiting it to ?[31mX"), "{out}");
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+}
+
 #[test]
 fn verify_completes_and_records_with_a_fake_counter() {
     let mut target = sleeper();
     let pid = target.id();
     let dir = temp("verify-state");
+    fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("raw.json");
     let o = avowatt()
         .args([
             "verify",
@@ -246,6 +309,8 @@ fn verify_completes_and_records_with_a_fake_counter() {
             "1",
             "--seed",
             "1",
+            "--out",
+            raw.to_str().unwrap(),
         ])
         .env("AVOWATT_POWERCAP", fake_powercap())
         .env("AVOWATT_STATE_DIR", &dir)
@@ -258,6 +323,18 @@ fn verify_completes_and_records_with_a_fake_counter() {
         String::from_utf8_lossy(&o.stderr)
     );
     assert!(out.contains("No change detected"), "{out}");
+    let doc: serde_json::Value = serde_json::from_slice(&fs::read(&raw).unwrap()).unwrap();
+    assert_eq!(doc["readings"].as_array().unwrap().len(), 4, "{doc}");
+    assert_eq!(doc["seed"], 1);
+    assert!(doc["readings"][0]["watts"].is_number());
+    assert!(doc["readings"][0]["applied"].is_boolean());
+    let again = avowatt()
+        .args(["verify", "--pid", &pid.to_string(), "--out"])
+        .arg(&raw)
+        .env("AVOWATT_POWERCAP", fake_powercap())
+        .output()
+        .unwrap();
+    assert!(!again.status.success(), "--out must not overwrite a file");
     assert_eq!(state(pid), 'S');
     let saved: serde_json::Value =
         serde_json::from_slice(&fs::read(dir.join("effects.json")).unwrap()).unwrap();
@@ -374,6 +451,8 @@ fn lockin_reports_a_weak_first_stage_and_saves_nothing_imprecise() {
             &target.id().to_string(),
             "--seconds",
             "6",
+            "--slot-ms",
+            "100",
             "--seed",
             "1",
         ])

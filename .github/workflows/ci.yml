@@ -1,6 +1,8 @@
 name: ci
 on:
+  # Branches only: a version tag is tested by release.yml, which runs the same checks.
   push:
+    branches: ["**"]
   pull_request:
 jobs:
   test:

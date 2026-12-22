@@ -1,0 +1,98 @@
+# 2026-12-22 04:45:20 avowatt 0.4.1, kernel 5.15.0-1115-intel-iotg, on mains: 1, thermald active, 3 repeats, 60 s blocks
+# busiest other processes: corunner.sh 5.0%; kube-apiserver 3.4%; kubelet 2.2%; 
+## repeat 1, alone
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +11.47 W (95% interval +11.33 to +11.61 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 118488, strong)
+  that is 11.4 W per CPU of the target's own work
+Precise enough to use as a prediction. It can overstate the saving when other busy programs take up the power this frees, so confirm with: sudo avowatt verify --pid 102309
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +10.53 W (95% interval +8.07 to +12.99 W, n=6)
+Pausing lowered package power.
+Mean power without the action 14.41 W, power limit (PL1) 15.0 W: power-limited.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+## repeat 1, corunner
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +2.31 W (95% interval +1.87 to +2.75 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 496294, strong)
+  that is 2.3 W per CPU of the target's own work
+Not used: the CPU was at its power limit, where other programs take up the power this frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid 102309
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +1.25 W (95% interval +0.78 to +1.72 W, n=6)
+Pausing lowered package power.
+Mean power without the action 14.96 W, power limit (PL1) 15.0 W: power-limited.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+## repeat 2, corunner
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +2.74 W (95% interval +1.98 to +3.50 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 90273, strong)
+  that is 2.7 W per CPU of the target's own work
+Not used: the CPU was at its power limit, where other programs take up the power this frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid 102309
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +1.83 W (95% interval +1.44 to +2.21 W, n=6)
+Pausing lowered package power.
+Mean power without the action 15.11 W, power limit (PL1) 15.0 W: power-limited.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+## repeat 2, alone
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +11.40 W (95% interval +11.16 to +11.64 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 117081, strong)
+  that is 11.4 W per CPU of the target's own work
+Precise enough to use as a prediction. It can overstate the saving when other busy programs take up the power this frees, so confirm with: sudo avowatt verify --pid 102309
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +11.21 W (95% interval +11.10 to +11.31 W, n=6)
+Pausing lowered package power.
+Mean power without the action 13.88 W, power limit (PL1) 15.0 W: below power limit.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+## repeat 3, alone
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +11.42 W (95% interval +11.12 to +11.72 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 110288, strong)
+  that is 11.4 W per CPU of the target's own work
+Precise enough to use as a prediction. It can overstate the saving when other busy programs take up the power this frees, so confirm with: sudo avowatt verify --pid 102309
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +11.20 W (95% interval +11.14 to +11.25 W, n=6)
+Pausing lowered package power.
+Mean power without the action 13.87 W, power limit (PL1) 15.0 W: below power limit.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+## repeat 3, corunner
+Pausing avowatt-exp2 (pid 102309) in a random pattern of 250ms slots for 60s.
+avowatt lockin: pausing avowatt-exp2 (pid 102309)
+Predicted change in package power: saving +2.14 W (95% interval +1.76 to +2.52 W, n=114)
+  first stage: pausing cut the target's CPU use by 100% of one CPU (F = 170727, strong)
+  that is 2.1 W per CPU of the target's own work
+Not used: the CPU was at its power limit, where other programs take up the power this frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid 102309
+Measuring pausing avowatt-exp2 (pid 102309) in 6 random pairs of 60s blocks with and without it, about 12 min.
+The first 10s of every block are discarded. It is undone at the end, or if avowatt stops.
+avowatt verify: pausing avowatt-exp2 (pid 102309)
+Change in CPU package power: saving +1.26 W (95% interval +1.00 to +1.52 W, n=6)
+Pausing lowered package power.
+Mean power without the action 15.00 W, power limit (PL1) 15.0 W: power-limited.
+Measured: package power from RAPL. Holds for this machine and this moment's workload.
+Saved to /tmp/tmp.yRbDQ6Egvy/state/effects.json; avowatt advise will use it.
+
+# note added afterwards: discard repeat 1, alone, verify. A release build ran from 04:46:53 to 04:47:04, inside its first pair.
+# the binary reports 0.4.1 but was built from 656a83d plus an unused-code cleanup, so these are the newer, wider intervals.

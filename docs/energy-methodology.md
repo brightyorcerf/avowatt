@@ -20,7 +20,9 @@ unattributed = dynamic * CPU time of processes we could not see / all CPU time
 residual     = whatever is left, shown with its sign
 ```
 
-All rows add up to the measured total. The residual is displayed so that errors are visible.
+All rows add up to the measured total by construction: "unattributed" fills any gap. The residual only
+shows bookkeeping problems, such as clock ticks that don't match. It can't show that the split itself
+is wrong.
 
 - **Baseline** is the lowest power seen since avowatt started. The true idle floor can only be lower,
   so processes are charged too little rather than too much.
@@ -65,13 +67,16 @@ The same targets with every core held at one speed (`experiments/m0/fixed_freq.p
 | 51% | -0.06 W (-0.22 to 0.06) | 3.31 W (3.26 to 3.38) | 6.6 |
 | 71% | 0.00 W (-0.06 to 0.05) | 4.73 W (4.69 to 4.76) | 6.7 |
 
-At a fixed speed the cost per unit of CPU is constant, so the jump is gone: it came from the
-frequency change, not from the extra CPU time. Two consequences:
+At a fixed 3 GHz the saving is proportional to CPU time from 41% to 71%, so the jump is gone: it came
+from the frequency change, not from the extra CPU time. Two consequences:
 
-- **CPU-time attribution is right within one frequency and wrong across frequencies.** A process
+- **CPU-time attribution fails when the frequency changes.** It worked for this one loop at 3 GHz,
+  which doesn't show that it works for other programs at a fixed speed. A process
   that pushes the CPU into a higher speed is charged the same per CPU-second as one that doesn't,
   although it causes far more power. This is the "ranking mismatch" mechanism of the design (§0.1).
-- At 1.4 GHz this target's power was below what one minute of measurement can resolve.
+- At 1.4 GHz this target's power was below what one minute of measurement can resolve. The sweep above
+  did find 0.39 W at 41% and 1474 MHz. That run was on battery and this one on mains; the cause of the
+  difference is not known.
 
 This is one target type on one machine, one run per setting.
 
@@ -79,8 +84,9 @@ Other findings:
 
 - Savings below roughly 0.2 W cannot be resolved in a one-minute run.
 - Under full load this laptop overheats (92 C) before reaching its 19 W power limit.
-- The firmware changes the power limit by itself: PL1 read 19 W on battery and 15 W a few minutes
-  later on mains power. avowatt therefore reads the limit again for every summary.
+- The power limit moves by itself: PL1 read 19 W on battery and 15 W a few minutes later on mains
+  power, and it drops as the package heats up (thermald is the likely cause). avowatt therefore reads
+  the limit again for every summary, and throughout every measurement.
 - With the limit lowered to 10 W, power settles at 9.93 W, so power-limit experiments are possible.
 
 ## The tool on real hardware (21 December 2026)
@@ -93,8 +99,7 @@ Runs of the avowatt binary itself as root, on mains power, cluster stopped:
   pausing half a core saved only 0.33 W. The self-test no longer pins, and warns about other load.
 - `avowatt verify` on a busy `python3` loop, 6 pairs of 12 s blocks: saving 13.21 W (12.98 to
   13.43), consistent with the pilot's 13.3 W. `avowatt advise` then cited this measured saving.
-- `avowatt top --json` with energy: the rows added up to the measured total to within 2e-15 J.
-  Without a calibrated idle floor, a process that runs for the whole window is mostly counted as
+- `avowatt top --json` with energy: without a calibrated idle floor, a process that runs for the whole window is mostly counted as
   baseline, which the output now explains.
 
 ## Limits
@@ -102,5 +107,7 @@ Runs of the avowatt binary itself as root, on mains power, cluster stopped:
 - One laptop (Intel i7-1165G7), synthetic Python loops, and one run per setting. These are
   feasibility results, not general conclusions.
 - Later runs were on battery, and the first ones did not record the power source.
-- The interval on each result comes from a block bootstrap within a single run. It does not cover
-  differences between runs.
+- The intervals on this page come from bootstrap methods that were later found to be too narrow, by a
+  factor of roughly 1.2 to 1.5 (`docs/report.md` §4.5). The 31% row may therefore not differ from
+  zero. Since 0.4.2 `verify` uses a Student-t interval and `lockin` uses batch means.
+- An interval describes a single run. It does not cover differences between runs.

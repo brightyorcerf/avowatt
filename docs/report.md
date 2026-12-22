@@ -8,7 +8,7 @@ The assignment was to build a Linux tool that identifies which processes consume
 
 avowatt does all of that, and adds one thing most such tools skip: it can check whether its own advice is right. When it says "stop this process to save power", it can pause that process in a controlled, randomized way and measure what the CPU actually does.
 
-What exists today (version 0.2.0):
+What exists today (version 0.4.3):
 
 | Part | What it does |
 |---|---|
@@ -65,7 +65,7 @@ unattributed = dynamic * CPU time of processes we could not see / all CPU time
 residual     = what is left, shown with its sign
 ```
 
-The rows always add up to the measured total (checked on real hardware to within 2e-15 J). The baseline is the idle floor, either calibrated with `avowatt calibrate --idle` or, if not, the lowest power seen in the session. The output says which one it is.
+The rows always add up to the measured total. That is true by construction, because "unattributed" fills any gap, so it checks the bookkeeping and says nothing about whether the split is right. The baseline is the idle floor, either calibrated with `avowatt calibrate --idle` or, if not, the lowest power seen in the session. The output says which one it is.
 
 Energy per process is always labelled an estimate, and the chip total is labelled a measurement.
 
@@ -84,6 +84,8 @@ A rule whose evidence is missing stays silent. It never assumes zero.
 To measure an action, avowatt pauses a process with SIGSTOP and resumes it with SIGCONT. The danger is obvious: if avowatt crashes while a process is paused, that process would stay frozen. The safeguards:
 
 - The target is pinned with a pidfd (a handle to one specific process), and its identity is checked after pinning, so a signal can never reach a different process.
+- avowatt ignores Ctrl-Z while it measures. Otherwise it would be stopped itself, with the target still paused and the watchdog waiting for a death that never comes. (`kill -STOP` cannot be ignored, so that case remains.)
+- A process that is already stopped is refused, because measuring would leave it running. Pausing the foreground job of a terminal gives a warning first: its shell takes the terminal back, and avowatt cannot undo that.
 - Only your own processes can be paused. Never avowatt itself, its parents (your shell and terminal), kernel threads, or a list of desktop and system processes.
 - A separate watchdog process waits next to the target and resumes it as soon as avowatt disappears, even after `kill -9`. A test does exactly that and checks the target keeps running.
 
@@ -91,17 +93,17 @@ To measure an action, avowatt pauses a process with SIGSTOP and resumes it with 
 
 Pausing is all or nothing. The second action, `--throttle PERCENT`, limits a process to a share of one CPU with the kernel's cgroup v2 `cpu.max` controller, which is closer to what a user would actually do to a background job. avowatt moves the process into a cgroup of its own (`/sys/fs/cgroup/avowatt/<pid>-<start time>`) and switches its limit on and off in the same random patterns as pausing. The period is 10 ms, so every quarter-second slot spans many periods; with the kernel's default 100 ms period, slots and periods would line up and create artifacts.
 
-Moving a process between cgroups needs root, so this action does too. The safety story is the same as for pausing: a watchdog started before the move lifts the limit and moves the process back if avowatt dies. If the original cgroup has gone in the meantime, it tries the nearest parent, but never the root cgroup, where the process would escape its session. Tested as root on the development laptop: a busy loop limited to 20% used about 20% of a CPU, and after `kill -9` of avowatt mid-run the loop was back in its terminal's cgroup with no cgroup left behind.
+Moving a process between cgroups needs root, so this action does too. The safety story is the same as for pausing: a watchdog started before the move lifts the limit and moves the process back if avowatt dies. If the original cgroup has gone in the meantime, it tries the nearest parent, but never the root cgroup, where the process would escape its session. Tested as root on the development laptop: a busy loop limited to 20% used about 20% of a CPU, and after `kill -9` of avowatt mid-run the loop was back in its terminal's cgroup and its own cgroup was gone (the empty parent, `/sys/fs/cgroup/avowatt`, stays until reboot).
 
 ## 4. Measuring what an action saves
 
 ### 4.1 Switchback (`verify`)
 
-Blocks with the process paused alternate with blocks where it runs, in random order within each pair. The first seconds of each block are thrown away while the chip settles. The difference in mean power is taken pair by pair, and a bootstrap over the pairs gives a 95% interval. Random order matters: if the order were fixed, a slow drift in heat or frequency would look like an effect.
+Blocks with the process paused alternate with blocks where it runs, in random order within each pair. The first seconds of each block are thrown away while the chip settles. The difference in mean power is taken pair by pair, and a Student-t interval over the pairs gives the 95% interval (see 4.5 for why not a bootstrap). Random order matters: if the order were fixed, a slow drift in heat or frequency would look like an effect.
 
 ### 4.2 Lock-in (`lockin`)
 
-Lock-in borrows a trick from physics labs. The process is paused in a pseudo-random on/off pattern of short slots (a 9-bit sequence that only repeats after 511 steps). avowatt then asks how much of the power signal follows that pattern. Anything that does not follow it is, by construction, other noise. The interval comes from a moving-block bootstrap.
+Lock-in borrows a trick from physics labs. The process is paused in a pseudo-random on/off pattern of short slots (a 9-bit sequence that only repeats after 511 steps). avowatt then asks how much of the power signal follows that pattern. Anything that does not follow it is, by construction, other noise. The interval comes from batch means: the steady slots are cut into 6 consecutive batches, the saving is measured in each, and a Student-t interval is put on those 6 numbers. Neighbouring slots are not independent (heat and clock speed drift slowly), but batches far apart nearly are.
 
 Lock-in is fast (a minute), but it can only resolve fairly large effects. Results are only used by the advisor if the interval is within 25% of the effect.
 
@@ -115,22 +117,35 @@ It answers a narrower question than it might seem. The saving itself does not ne
 
 ### 4.4 Placebo and self-test
 
-`avowatt lockin selftest` starts a busy loop, runs lock-in on it, and then runs the same pattern again without pausing anything. It passes only if the real run finds the effect within 20% with a strong first stage (here the first stage is a check that pausing works at all, since avowatt controls the busy loop) and the placebo's interval includes zero. If the placebo ever finds an effect, the method is broken, and the self-test fails.
+`avowatt lockin selftest` starts a busy loop, runs lock-in on it, and then runs the same pattern again without pausing anything. It passes only if the real run finds the effect within 20% with a strong first stage (here the first stage is a check that pausing works at all, since avowatt controls the busy loop) and the placebo's interval includes zero while being narrow, within 20% of the real effect. Without that second condition a very noisy run would pass simply by being vague. A 95% interval misses zero about once in 20 runs even when the method is fine, so a single failure is a reason to repeat, not proof that something is broken. One passing placebo is also not a calibration; section 4.5 is the closer thing to that.
+
+### 4.5 Checking the intervals themselves
+
+A "95% interval" should contain the true value 95% of the time. I checked that by simulation, feeding avowatt's own estimator code thousands of runs where the true saving is known to be zero. The first versions used bootstrap intervals and failed this check:
+
+| Method | Claimed | Actually covered |
+|---|---:|---:|
+| verify, 5 to 6 pairs (bootstrap) | 95% | about 85% |
+| verify, 12 pairs (bootstrap) | 95% | about 90% |
+| lock-in (moving-block bootstrap) | 95% | about 87 to 90% |
+
+A bootstrap from 5 to 12 numbers is known to be overconfident, and the lock-in version only had 8 blocks to resample. The unit test meant to catch this only demanded 90%, so it passed. Since 0.4.2, verify uses a Student-t interval (95.5%, 94.5% and 94.0% coverage at 5, 6 and 12 pairs) and lock-in uses batch means (about 95% for independent or mildly correlated noise, 93% for strongly correlated noise, and 88% in the most extreme case simulated, where each slot keeps 95% of the last one's noise; slower drift than that would do worse). The tests now check coverage directly, including with correlated noise.
+
+Every interval in section 5 was made with the old method, and is too narrow by a factor of roughly 1.2 to 1.5, except those in the co-runner table of section 5.3. The large effects don't depend on this. Two results do: the 31% row in section 5.2 (0.06 to 0.33 W), which may not differ from zero, and the 28 W comparison in section 5.3, which is called inconclusive for this and other reasons.
 
 ## 5. Results
 
-All measurements are from one laptop (Intel Core i7-1165G7, Linux 5.15), 21 to 22 December 2026. Raw output is in `experiments/m0`. These are feasibility results, not general conclusions.
+All measurements are from one laptop (Intel Core i7-1165G7, Linux 5.15), 21 to 22 December 2026. The printed output of the experiments in 5.2 and 5.3 is in `experiments/m0` and `experiments/m1`. The self-test, `verify` and `--throttle` runs in 5.1 and the first table of 5.3 were copied from the terminal and have no output file. No run so far saved its individual slots or blocks, so none of the intervals can be recomputed; `--out FILE`, new in 0.4.2, saves every reading with the seed, power limit, temperature and code version from now on. These are feasibility results, not general conclusions.
 
 ### 5.1 The tool itself
 
 | Check | Result |
 |---|---|
 | Lock-in self-test, busy loop paused (21 December) | real: 11.85 W saved (95% interval 11.66 to 12.05). placebo: 0.01 W (-0.09 to 0.11). Both pass |
-| Lock-in self-test with the first-stage check (22 December, other programs using 41% of a CPU) | real: 10.50 W (10.32 to 10.73), pausing cut the loop's CPU use by 100% of one CPU (F about 220,000). placebo: 0.07 W (-0.24 to 0.33). Both pass |
+| Lock-in self-test with the first-stage check (22 December, other programs using 41% of a CPU) | real: 10.50 W (10.32 to 10.73), pausing cut the loop's CPU use by 100% of one CPU. placebo: 0.07 W (-0.24 to 0.33). Both pass |
 | `lockin --throttle 50` on a busy loop, 30 s | limiting cut the loop's CPU use by 49% of one CPU (F about 10,000); predicted saving 4.72 W (2.09 to 7.26), too wide to use from a 30 s run |
 | `verify` on a busy Python loop, 6 pairs | 13.21 W (12.98 to 13.43), consistent with the earlier pilot's 13.3 W |
 | `verify` in the recorded demo, 5 pairs of 8 s | 7.82 W (5.59 to 9.96). Short blocks give a wider interval, as expected |
-| Energy rows against the measured total | differ by 2e-15 J |
 
 The first self-test attempt failed (0.33 W). The busy loop had been pinned to the hyperthread sibling of a core that another program was using, so pausing it freed little. The fix was to stop pinning, and to warn when other programs are using the CPU.
 
@@ -155,40 +170,53 @@ Going from 41% to 51% of a CPU raised the saving about 17 times, where splitting
 | 51% | -0.06 W | 3.31 W |
 | 71% | 0.00 W | 4.73 W |
 
-That is about 6.5 W per CPU at 3 GHz, at every load. So splitting by CPU time is right at one frequency and wrong across frequencies: a process that pushes the CPU into a higher speed is charged the same per CPU-second as one that doesn't, though it causes far more power. This is the main finding, and it is a direct reason to measure instead of trusting a share.
+For this loop at 3 GHz the saving was proportional to CPU time from 41% to 71%, about 6.5 W per CPU. That is three points from one program, so it does not show that splitting by CPU time is right in general at a fixed speed; a different instruction mix would draw different power. The 1.4 GHz column is too close to zero to say anything, and it does not agree with the first table, where 41% at 1.47 GHz saved 0.39 W; one run was on battery and the other on mains, and I don't know the cause. What the two tables do show is that the split fails when the speed changes: a process that pushes the CPU into a higher speed is charged the same per CPU-second as one that doesn't, though it causes far more power. This is the main finding, and it is a direct reason to measure instead of trusting a share.
 
-### 5.3 Does lock-in predict what verify measures?
+### 5.3 Does a second busy program eat the saving?
 
-The design treats lock-in only as a fast predictor, to be checked against switchback (experiment E2). Two small versions of that check ran on 22 December, each comparing a 60 s lock-in run with a switchback run of 6 pairs of 20 s blocks on the same busy loop.
+A target busy loop was paused in two settings: running alone, and next to a second busy loop that was never touched. Nothing else was changed. Each setting was measured three times, with the order alternating, first with a 60 s lock-in run and then with `verify` (6 pairs of 60 s blocks, first 10 s discarded). The script is `experiments/m1/corunner.sh`, its output is `corunner_result.txt`, and temperature, mean clock speed and power limit every 2 s are in `corunner_trace.csv`.
 
-The first was an accident. A browser and a stray busy loop left over from an earlier test (my mistake, found later) kept the laptop at its 15 W limit:
+| Setting | Repeat | Mean power, target running | Lock-in prediction | `verify` outcome |
+|---|---:|---:|---:|---:|
+| Alone | 1 | 14.41 W | 11.47 W (11.33 to 11.61) | discarded |
+| Alone | 2 | 13.88 W | 11.40 W (11.16 to 11.64) | 11.21 W (11.10 to 11.31) |
+| Alone | 3 | 13.87 W | 11.42 W (11.12 to 11.72) | 11.20 W (11.14 to 11.25) |
+| With co-runner | 1 | 14.96 W | 2.31 W (1.87 to 2.75) | 1.25 W (0.78 to 1.72) |
+| With co-runner | 2 | 15.11 W | 2.74 W (1.98 to 3.50) | 1.83 W (1.44 to 2.21) |
+| With co-runner | 3 | 15.00 W | 2.14 W (1.76 to 2.52) | 1.26 W (1.00 to 1.52) |
+
+The discarded run read 10.53 W (8.07 to 12.99). A software build ran on the laptop for about 10 s during its first pair. The mean power in that row is affected too.
+
+Pausing the same loop saved 11.2 W when it ran alone and 1.4 W on average next to a co-runner, 87% less. The co-runner intervals and the alone intervals are nowhere near each other.
+
+The power limit explains the size of this. With both loops running, the package sat at 90 C on average and at its 15 W limit. One loop alone already draws 13.9 W. So the second loop can add only about 1 W before the limit stops it, and that is roughly what removing it saves. This is the displacement effect that hypothesis H1 is about, though not a test of H1, which is about limiting to 50% and covers 12 conditions. The co-runner's own speed was not recorded, so that it used the freed power is the likely explanation and not something measured here.
+
+Lock-in agreed with `verify` to within 0.3 W when the loop ran alone. With the co-runner it read higher in all three repeats, by 0.9 to 1.1 W. A likely reason is that its quarter-second slots are faster than the chip's power management, so it sees part of a saving that does not last. For this reason:
+
+- `avowatt lockin` does not save a prediction made at the power limit and points to `verify`. This is deliberately cautious: at the limit without a busy co-runner the prediction could still be fine, but no run here tests that case.
+- Every saved prediction comes with a warning that it can overstate the saving when other busy programs can use the freed power. The advisor also labels lock-in numbers "predicted, not verified".
+
+Two earlier, weaker runs came before this one, each a 60 s lock-in run and one `verify` run of 6 pairs of 20 s blocks. The first was an accident: a browser and a stray busy loop left over from an earlier test (my mistake, found later) kept the laptop at its 15 W limit.
 
 | Action | Lock-in prediction | Switchback outcome |
 |---|---:|---:|
 | Pause | 1.43 W (0.67 to 1.87) | -0.05 W (-0.06 to -0.04) |
 | Limit to 50% of a CPU | 0.17 W (-0.19 to 0.40) | 0.01 W (-0.01 to 0.03) |
 
-The second was controlled (`experiments/m1/displacement.sh`, raw output in `displacement_result.txt`). A target loop and a co-runner loop ran together, with the power limit set first to 28 W, then to 10 W. A browser was also using about a third of a CPU.
+The second set the power limit to 28 W and then to 10 W, with a co-runner in both (`experiments/m1/displacement.sh`, output in `displacement_result.txt`):
 
-| Power limit | Mean power | Lock-in prediction | Switchback outcome |
+| Power limit set | Mean power | Lock-in prediction | Switchback outcome |
 |---|---:|---:|---:|
-| 28 W (headroom) | 17.7 W | 1.73 W (1.01 to 2.48) | 0.22 W (-0.82 to 1.01) |
-| 10 W (binding) | 9.95 W | 0.94 W (0.70 to 1.22) | -0.01 W (-0.09 to 0.08) |
+| 28 W | 17.7 W | 1.73 W (1.01 to 2.48) | 0.22 W (-0.82 to 1.01) |
+| 10 W | 9.95 W | 0.94 W (0.70 to 1.22) | -0.01 W (-0.09 to 0.08) |
 
-In every comparison pausing the target saved little or nothing over 20 s blocks: the co-runner took up the freed power. That is the displacement effect hypothesis H1 is about. What surprised me is that it also happened at 28 W, when the power limit was nowhere near binding. My guess is that another budget was binding instead, such as temperature or the turbo frequency limits for several busy cores (this laptop reached 92 C under full load before reaching a 19 W limit), but temperature and frequency were not recorded, so this is unexplained.
-
-Lock-in predicted a larger saving than switchback measured, in all three comparisons with a busy co-runner. Its quarter-second slots are faster than the chip's power management, which hands the freed budget to other programs over seconds, so lock-in sees a saving that does not last. Two changes followed:
-
-- `avowatt lockin` refuses to save a prediction made at the power limit and points to `verify`.
-- Every saved prediction now comes with a warning that it can overstate the saving when other busy programs can use the freed power. The advisor already labels lock-in numbers "predicted, not verified".
-
-These are single runs on one machine with a browser running, so they are reasons for caution, not general results. The full experiments in the design (E1, E2) would record temperature and frequency and repeat each setting.
+The 10 W row fits the result above: no lasting saving at a binding limit. The 28 W row is inconclusive. It was meant to be the setting with room to spare, but when it was repeated with the limit logged, 28 W did not hold: it fell to 15 to 19 W within seconds (section 5.4). Its intervals are also too narrow (section 4.5), and with honest widths the lock-in and switchback numbers in it are not clearly different. Its 20 s blocks are shorter than the 28 s window over which the chip averages power, which pulls the measured difference toward zero in both rows. That is why the co-runner experiment uses 60 s blocks and changes the co-runner instead of the limit.
 
 ### 5.4 Other observations
 
 - Savings below about 0.2 W could not be resolved in a one-minute run.
 - Under full load the laptop reached 92 C before reaching its 19 W limit.
-- The firmware changed the power limit on its own (19 W on battery, 15 W a few minutes later on mains), so avowatt reads the limit again for every summary.
+- The power limit moves on its own. It read 19 W on battery and 15 W a few minutes later on mains, and when set to 28 W with two busy loops running it was down to 17 W within 8 s as the package reached 88 C (`experiments/m1/displacement_trace.csv`). thermald was active and is the likely cause. avowatt reads the limit again for every summary, and since 0.4.2 throughout every measurement: a run counts as power-limited if the lowest limit seen would have been binding.
 - With the limit set to 10 W, power settled at 9.93 W, so the power-limit experiments in the design are possible.
 - The platform (psys) energy counter, which should cover the whole laptop and so read more than the CPU package, read 0.44 W while the package drew 14.77 W, and barely moved under extra load. The firmware exposes the counter without feeding it real data. The zone shows as "disabled", but that flag only says its power limit is not enforced; switching it on would cap the laptop's power, not fix the counter. `avowatt doctor` now compares the two counters for a second and reports a platform reading lower than the package as not real.
 
@@ -196,11 +224,11 @@ These are single runs on one machine with a browser running, so they are reasons
 
 ### 6.1 Testing
 
-95 automated tests pass (66 in the library, 14 in the program, 15 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
+105 automated tests pass (73 in the library, 15 in the program, 17 end-to-end against the real binary), and formatting and lint checks are clean. One of the library tests only runs as root (limiting a real busy loop with `cpu.max`); it was run by hand. They include:
 
 - parsers fed hostile input (process names with brackets and spaces, truncated files);
 - the statistics, checked against effects planted in a simulated world, with a placebo that must find nothing;
-- the safety properties: refusing PID 1, the tool itself and other users' processes; resuming the target after `kill -9` of avowatt;
+- the safety properties: refusing PID 1, the tool itself and other users' processes; resuming the target after `kill -9` of avowatt, and not leaving it paused after Ctrl-Z;
 - a fake energy counter (via `AVOWATT_POWERCAP`), so whole commands run in CI without hardware;
 - the screens, rendered into a test terminal at several sizes, including tiny ones;
 - the packaging helper scripts, against a fake `/sys` tree, including a case where they must refuse to touch a file outside the powercap tree;
@@ -218,15 +246,15 @@ The main program has no special capabilities. Energy needs read access to the RA
 
 ## 7. Limits and honesty
 
-- One laptop, synthetic loads, and one run per setting. Nothing here shows how the numbers look on other machines.
-- The intervals come from a bootstrap inside a single run. They do not cover differences between runs.
+- One laptop, synthetic loads, and one run per setting (three for the co-runner experiment). Nothing here shows how the numbers look on other machines.
+- The intervals describe the noise inside a single run. They do not cover differences between runs. Their coverage was checked by simulation (4.5), not on real repeated runs.
 - Limiting with `cpu.max` needs root, and while limited the process sits outside its session's cgroup, so that cgroup's memory and other limits don't apply to it for the length of the measurement.
 - Wakeup advice is a heuristic. Pausing a process does not reveal what its wakeups cost.
-- The pre-registered hypotheses in `docs/architecture.md` (that under a binding power limit throttling saves less than 5% of power and of energy, and that measured advice beats top-CPU advice) have not been tested. The designed experiments need about two weeks of machine time. What exists is the tool that would run them and the feasibility results above.
+- The planned hypotheses in `docs/architecture.md` (that under a binding power limit throttling saves less than 5% of power and of energy, and that measured advice beats top-CPU advice) have not been tested. The designed experiments need about two weeks of machine time. What exists is the tool that would run them and the feasibility results above.
 
 ## 8. Future work
 
-The design document (`docs/architecture.md`) lists what is next: the pre-registered experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone on machines whose firmware feeds it (`doctor` tells which), a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
+The design document (`docs/architecture.md`) lists what is next: the planned experiments, perf-counter-based attribution (with the extra collectors it needs), using the platform (psys) energy zone on machines whose firmware feeds it (`doctor` tells which), a signed apt repository, and a long-running daemon with an exporter. A study of wakeup costs with eBPF is also planned, since pausing cannot measure them.
 
 ## References
 

@@ -1,14 +1,14 @@
 //! `verify`, `lockin`, `lockin selftest` and `calibrate`: the commands that measure.
 
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
 
 use avowatt_core::actuator::{self, Pause, Refusal, Target, Throttle};
-use avowatt_core::experiment::{self, LockIn, PackageMeter, Placebo};
-use avowatt_core::limits;
-use avowatt_core::rapl;
+use avowatt_core::experiment::{self, LockIn, PackageMeter, Placebo, Reading};
+use avowatt_core::limits::Regime;
 use avowatt_core::sampler::{Sampler, sanitize};
 use avowatt_core::stats::Estimate;
 use avowatt_core::store::{self, Effect, Method, PowerSource};
@@ -22,11 +22,10 @@ const SETTLE: Duration = Duration::from_secs(2);
 const SELFTEST_MAX_RATIO: f64 = 0.20;
 
 fn meter() -> Result<PackageMeter, String> {
-    let domains = rapl::packages(&crate::powercap());
-    if domains.is_empty() {
-        return Err("no RAPL package energy counter found on this machine".into());
-    }
-    PackageMeter::new(domains).map_err(|e| match e.kind() {
+    PackageMeter::new(&crate::powercap()).map_err(|e| match e.kind() {
+        io::ErrorKind::NotFound => {
+            "no RAPL package energy counter found on this machine".to_string()
+        }
         io::ErrorKind::PermissionDenied => {
             "the RAPL energy counter is root-only: run with sudo".to_string()
         }
@@ -35,12 +34,12 @@ fn meter() -> Result<PackageMeter, String> {
 }
 
 /// Draws the lock-in picture as slots arrive, or logs progress when not on a terminal.
-fn lockin_view(name: &str, total: usize, slot_ms: u64, seed: u64) -> impl FnMut(&[bool], &[f64]) {
+fn lockin_view(name: &str, total: usize, slot_ms: u64) -> impl FnMut(&[bool], &[f64]) {
     let mut board = Board::new();
     let name = name.to_string();
     move |codes, powers| {
         if board.live() {
-            let lines = show::lockin_frame(&board, &name, codes, powers, total, slot_ms, seed);
+            let lines = show::lockin_frame(&board, &name, codes, powers, total, slot_ms);
             board.draw(&lines);
         } else {
             show::log(&name, powers.len(), total);
@@ -77,6 +76,15 @@ impl experiment::Action for Act {
 }
 
 fn act(target: Target, o: &Options) -> Result<Act, String> {
+    sys::ignore_terminal_stops();
+    if o.throttle.is_none() && target.foreground_job {
+        eprintln!(
+            "Warning: {} is the foreground job of its terminal. Pausing it works like Ctrl-Z there: \
+             the shell takes the terminal back, and the program ends up in the background \
+             (type fg in that terminal to get it back).",
+            sanitize(&target.name)
+        );
+    }
     match o.throttle {
         None => Ok(Act::Pause(
             Pause::new(target, &actuator::self_watchdog())
@@ -153,16 +161,84 @@ fn save(name: &str, method: Method, action: &str, estimate: Estimate) {
     }
 }
 
-fn regime_note(mean_w: f64) -> String {
-    let pl1 = limits::effective_pl1(&limits::read(&crate::powercap()));
-    let regime = limits::regime(Some(mean_w), pl1);
-    match pl1 {
-        Some(pl1) => format!(
-            "Mean power without the action {mean_w:.2} W, power limit (PL1) {pl1:.1} W: {}.",
-            regime.label()
-        ),
-        None => format!("Mean power without the action {mean_w:.2} W; power limit unreadable."),
+fn regime_note(readings: &[Reading]) -> String {
+    let (mean, limit, regime) = experiment::run_regime(readings);
+    let mean_w = mean.unwrap_or(f64::NAN);
+    let limit = match limit {
+        Some((low, high)) if high - low >= 0.1 => {
+            format!("{low:.1} to {high:.1} W during the run")
+        }
+        Some((low, _)) => format!("{low:.1} W"),
+        None => {
+            return format!("Mean power without the action {mean_w:.2} W; power limit unreadable.");
+        }
+    };
+    format!(
+        "Mean power without the action {mean_w:.2} W, power limit (PL1) {limit}: {}.",
+        regime.label()
+    )
+}
+
+fn stopped(e: io::Error) -> String {
+    if e.raw_os_error().is_some() {
+        format!("measurement stopped: {e} (the process may have exited)")
+    } else {
+        format!("measurement stopped: {e}")
     }
+}
+
+/// Opens the `--out` file before measuring, so a bad path fails at once and not after 24 minutes.
+/// It never overwrites, and as root it never follows a link somebody planted.
+fn open_out(o: &Options) -> Result<Option<File>, String> {
+    let Some(path) = &o.out else { return Ok(None) };
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map(Some)
+        .map_err(|e| format!("can't create {}: {e}", path.display()))
+}
+
+/// Every slot or block with its conditions, so the analysis can be redone later.
+fn write_raw(
+    file: Option<File>,
+    o: &Options,
+    method: Method,
+    name: &str,
+    seed: u64,
+    estimate: Option<Estimate>,
+    readings: &[Reading],
+) -> Result<(), String> {
+    let Some(file) = file else { return Ok(()) };
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let settings = match method {
+        Method::Verify => serde_json::json!({
+            "pairs": o.pairs, "block_s": o.block, "discard_s": o.discard,
+        }),
+        Method::Lockin => serde_json::json!({ "seconds": o.seconds, "slot_ms": o.slot_ms }),
+    };
+    let doc = serde_json::json!({
+        "format": 1,
+        "tool_version": env!("CARGO_PKG_VERSION"),
+        "commit": option_env!("AVOWATT_COMMIT"),
+        "kernel": kernel.trim(),
+        "source": "rapl-package",
+        "method": method,
+        "action": action_key(o),
+        "target": name,
+        "seed": seed,
+        "settings": settings,
+        "finished_at": store::now(),
+        "power_source": PowerSource::detect(Path::new("/sys/class/power_supply")),
+        "estimate": estimate,
+        "readings": readings,
+    });
+    serde_json::to_writer_pretty(&file, &doc)
+        .map_err(io::Error::from)
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("can't write the --out file: {e}"))?;
+    println!("Every reading is in the --out file.");
+    Ok(())
 }
 
 pub fn verify(o: &Options) -> Result<(), String> {
@@ -172,6 +248,7 @@ pub fn verify(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let minutes = (o.pairs as u64 * 2 * o.block) as f64 / 60.0;
+    let out = open_out(o)?;
     let mut act = act(target, o)?;
     eprintln!(
         "Measuring {} in {} random pairs of {}s blocks with and without it, about {minutes:.0} min.\n\
@@ -185,7 +262,7 @@ pub fn verify(o: &Options) -> Result<(), String> {
     let mut board = Board::new();
     let mut view = |pairs: &[(f64, f64)], total: usize| {
         if board.live() {
-            let lines = show::verify_frame(&board, pairs, total, o.block, seed);
+            let lines = show::verify_frame(&board, pairs, total, o.block);
             board.draw(&lines);
         } else {
             show::log("pairs", pairs.len(), total);
@@ -203,10 +280,8 @@ pub fn verify(o: &Options) -> Result<(), String> {
     );
     drop(act);
     let verb = verb(o);
-    let r =
-        result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
+    let r = result.map_err(stopped)?;
     let e = r.estimate.ok_or("not enough data")?;
-    let off: f64 = r.pairs.iter().map(|p| p.0).sum::<f64>() / r.pairs.len() as f64;
     println!(
         "\navowatt verify: {}",
         acting_on(o, &format!("{name} (pid {pid})"))
@@ -222,12 +297,20 @@ pub fn verify(o: &Options) -> Result<(), String> {
             "No change detected: the interval includes zero.".into()
         }
     );
-    println!("{}", regime_note(off));
+    println!("{}", regime_note(&r.readings));
     println!(
         "Measured: package power from RAPL. Holds for this machine and this moment's workload."
     );
     save(&raw_name, Method::Verify, &action_key(o), e);
-    Ok(())
+    write_raw(
+        out,
+        o,
+        Method::Verify,
+        &raw_name,
+        seed,
+        r.estimate,
+        &r.readings,
+    )
 }
 
 fn capital(s: &str) -> String {
@@ -269,6 +352,7 @@ pub fn lockin(o: &Options) -> Result<(), String> {
     let raw_name = target.name.clone();
     let name = sanitize(&raw_name);
     let slots = (o.seconds * 1000 / o.slot_ms) as usize;
+    let out = open_out(o)?;
     let mut act = act(target, o)?;
     eprintln!(
         "{} in a random pattern of {}ms slots for {}s.",
@@ -284,34 +368,23 @@ pub fn lockin(o: &Options) -> Result<(), String> {
         Duration::from_millis(o.slot_ms),
         SETTLE,
         seed,
-        &mut lockin_view(&name, slots, o.slot_ms, seed),
+        &mut lockin_view(&name, slots, o.slot_ms),
     );
     drop(act);
     let verb = verb(o);
-    let r =
-        result.map_err(|e| format!("measurement stopped: {e} (the process may have exited)"))?;
+    let r = result.map_err(stopped)?;
     println!(
         "\navowatt lockin: {}",
         acting_on(o, &format!("{name} (pid {pid})"))
     );
     print_lockin("Predicted change in package power", &verb, &r);
-    let running: Vec<f64> = r
-        .codes
-        .iter()
-        .zip(&r.powers)
-        .filter(|(on, _)| !**on)
-        .map(|(_, w)| *w)
-        .collect();
-    let mean = (!running.is_empty()).then(|| running.iter().sum::<f64>() / running.len() as f64);
-    let pl1 = limits::effective_pl1(&limits::read(&crate::powercap()));
-    if limits::regime(mean, pl1) == limits::Regime::Binding {
-        // experiments/m1, 22 December 2026: with a busy co-runner at a 10 W limit, lock-in
-        // predicted 0.94 W for pausing a busy loop and switchback measured -0.01 W. Quarter-second
-        // slots are faster than the power controller, which hands the freed budget to other
-        // processes over seconds.
+    println!("{}", regime_note(&r.readings));
+    if experiment::run_regime(&r.readings).2 == Regime::Binding {
+        // experiments/m1/corunner_result.txt: at the power limit with a busy co-runner, lock-in
+        // read about 0.9 W higher than switchback in all three repeats.
         println!(
-            "Not used: the CPU was at its power limit, where other programs take up the power this \
-             frees within seconds, faster than lock-in can see. Measure it with: sudo avowatt verify --pid {pid}"
+            "Not used: the CPU was at its power limit during this run. If another program is busy \
+             there, lock-in overstates the saving. Measure it with: sudo avowatt verify --pid {pid}"
         );
     } else if r.usable() {
         let flag = o
@@ -334,7 +407,21 @@ pub fn lockin(o: &Options) -> Result<(), String> {
             experiment::LOCKIN_MAX_RATIO * 100.0
         );
     }
-    Ok(())
+    write_raw(
+        out,
+        o,
+        Method::Lockin,
+        &raw_name,
+        seed,
+        r.estimate,
+        &r.readings,
+    )
+}
+
+/// The placebo must find nothing, and must have been able to find something: a noisy run whose
+/// interval includes zero only because it is wide proves nothing.
+fn placebo_passes(placebo: &Estimate, real: &Estimate) -> bool {
+    placebo.covers_zero() && placebo.half_width() <= SELFTEST_MAX_RATIO * real.saving_w.abs()
 }
 
 struct Spinner(Child);
@@ -360,6 +447,7 @@ fn other_load_percent() -> f64 {
 }
 
 pub fn selftest() -> Result<(), String> {
+    sys::ignore_terminal_stops();
     let mut meter = meter()?;
     let load = other_load_percent();
     if load > 30.0 {
@@ -391,7 +479,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut lockin_view("real", 240, 250, 42),
+        &mut lockin_view("real", 240, 250),
     )
     .map_err(|e| e.to_string())?;
     drop(pause);
@@ -402,7 +490,7 @@ pub fn selftest() -> Result<(), String> {
         slot,
         SETTLE,
         42,
-        &mut lockin_view("placebo", 240, 250, 42),
+        &mut lockin_view("placebo", 240, 250),
     )
     .map_err(|e| e.to_string())?;
     drop(spinner);
@@ -412,17 +500,21 @@ pub fn selftest() -> Result<(), String> {
         .estimate
         .is_some_and(|e| e.saving_w > 0.0 && e.resolved(SELFTEST_MAX_RATIO))
         && real.first_stage.is_some_and(|f| f.strong());
-    let placebo_ok = placebo.estimate.is_some_and(|e| e.covers_zero());
+    let placebo_ok = placebo
+        .estimate
+        .zip(real.estimate)
+        .is_some_and(|(p, r)| placebo_passes(&p, &r));
     println!(
-        "real effect resolved within ±{:.0}% with a strong first stage: {}\nplacebo interval includes zero: {}",
+        "real effect resolved within ±{:.0}% with a strong first stage: {}\nplacebo interval includes zero and is within ±{:.0}% of the real effect: {}",
         SELFTEST_MAX_RATIO * 100.0,
         if real_ok { "PASS" } else { "FAIL" },
+        SELFTEST_MAX_RATIO * 100.0,
         if placebo_ok { "PASS" } else { "FAIL" }
     );
     if real_ok && placebo_ok {
         Ok(())
     } else {
-        Err("self-test failed: lock-in is not reliable on this machine right now (other load, or a noisy counter)".into())
+        Err("self-test failed. Other load or a noisy counter can cause this, and about 1 run in 20 fails by chance: close other programs and run it again".into())
     }
 }
 
@@ -462,4 +554,23 @@ pub fn calibrate(seconds: usize) -> Result<(), String> {
         }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_noisy_placebo_does_not_pass_just_by_including_zero() {
+        let e = |saving_w: f64, half: f64| Estimate {
+            saving_w,
+            lo_w: saving_w - half,
+            hi_w: saving_w + half,
+            n: 114,
+        };
+        let real = e(10.5, 0.2);
+        assert!(placebo_passes(&e(0.07, 0.29), &real));
+        assert!(!placebo_passes(&e(0.5, 6.0), &real), "too wide to tell");
+        assert!(!placebo_passes(&e(0.5, 0.2), &real), "found an effect");
+    }
 }

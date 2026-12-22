@@ -13,7 +13,6 @@ const PAUSED: Rgb = (94, 234, 212);
 const INTERVAL: Rgb = (240, 240, 240);
 const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
 /// Fewer resamples than the final result: the picture only needs to look right.
-const PREVIEW_REPS: usize = 300;
 const LABEL: usize = 10;
 
 pub struct Board {
@@ -131,13 +130,7 @@ fn levels(values: &[f64]) -> Vec<char> {
 
 /// `verify`: the latest pair as two bars, then every pair's saving and the 95% interval on a
 /// number line that always includes zero, so you can see whether the interval clears it.
-pub fn verify_frame(
-    b: &Board,
-    pairs: &[(f64, f64)],
-    total: usize,
-    block_s: u64,
-    seed: u64,
-) -> Vec<String> {
+pub fn verify_frame(b: &Board, pairs: &[(f64, f64)], total: usize, block_s: u64) -> Vec<String> {
     let width = b.width();
     let done = pairs.len();
     let head = if done < total {
@@ -171,7 +164,7 @@ pub fn verify_frame(
 
     let diffs: Vec<f64> = pairs.iter().map(|(off, on)| off - on).collect();
     let estimate = (diffs.len() >= 2)
-        .then(|| stats::paired_estimate(&diffs, PREVIEW_REPS, seed))
+        .then(|| stats::paired_estimate(&diffs))
         .flatten();
     let (mut lo, mut hi) = (0.0_f64, 0.5_f64);
     for &d in &diffs {
@@ -243,7 +236,6 @@ pub fn lockin_frame(
     powers: &[f64],
     total: usize,
     slot_ms: u64,
-    seed: u64,
 ) -> Vec<String> {
     let width = b.width();
     let window = width - LABEL;
@@ -272,7 +264,7 @@ pub fn lockin_frame(
         b.dim("power follows pattern = real saving")
     ));
     let estimate = (done >= 16)
-        .then(|| stats::lockin_estimate(codes, powers, PREVIEW_REPS, seed))
+        .then(|| stats::lockin_estimate(codes, powers))
         .flatten();
     lines.push(match estimate {
         Some(e) => format!("{}{}", label("estimate"), describe(&e)),
@@ -325,10 +317,10 @@ mod tests {
     #[test]
     fn verify_picture_fits_and_shows_the_interval() {
         let b = plain();
-        let start = verify_frame(&b, &[], 12, 60, 1);
+        let start = verify_frame(&b, &[], 12, 60);
         assert!(start[0].starts_with("pair 1 of 12") && start[0].ends_with("24 min left"));
         let pairs: Vec<(f64, f64)> = (0..6).map(|i| (20.0 + f64::from(i % 2), 8.0)).collect();
-        let lines = verify_frame(&b, &pairs, 12, 60, 1);
+        let lines = verify_frame(&b, &pairs, 12, 60);
         assert!(widest(&lines) <= b.width(), "{lines:#?}");
         assert!(
             lines
@@ -343,7 +335,7 @@ mod tests {
         let b = plain();
         let codes = stats::prbs(240, 3);
         let powers: Vec<f64> = codes.iter().map(|&p| if p { 5.0 } else { 15.0 }).collect();
-        let lines = lockin_frame(&b, "real", &codes, &powers, 240, 250, 1);
+        let lines = lockin_frame(&b, "real", &codes, &powers, 240, 250);
         assert!(widest(&lines) <= b.width(), "{lines:#?}");
         let pattern: Vec<char> = lines[1].chars().skip(LABEL).collect();
         let power: Vec<char> = lines[2].chars().skip(LABEL).collect();

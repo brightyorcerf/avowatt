@@ -11,8 +11,8 @@ What exists in the code today, against the milestones in §12. Everything else i
 | **M0** | Python E0 pilot and suite (`experiments/m0`): gate passed for heavy targets (100% and 50% CPU), failed for light ones (20%, 5%) in 60 s. PL1 lowered to 10 W binds (settles at 9.93 W). CPU-use sweep with frequency | Prior art in §2: five entries checked on 22 December 2026 (see §2); the rest still unchecked |
 | **M1a** | Process identity `(pid, start_time)` read through a dirfd; CPU, RSS and I/O collectors; missing values as `None`; USS for advice candidates; thread wakeup counts (voluntary context switches summed over `task/*/status`, sampled every 5 s, not every tick); recorder (`avowatt record` / `replay`: `manifest.json` plus `ticks.jsonl`, a format version that readers check, flushed per line; JSON lines instead of Parquet to avoid heavy dependencies) | PSS, schedstat and perf collectors and tiered sampling threads, moved to §11: nothing avowatt does needs them yet, and unused collectors are dead code |
 | **M1b** | Package energy with wrap and reset handling; PowerLimits on both interfaces and the binding/headroom regime; exact accounting; `cputime-v1`; idle-floor calibration per power source; suspend and stalled intervals excluded; `doctor`; CLI with JSON; domain-role tree (`rapl::topology` reads the zones with roles and state, shown by `doctor`, not yet used for energy) | Moved to §11: core energy, and psys energy as a measure (on the development laptop the psys counter reads about 0.44 W while the package alone draws about 15 W, so the firmware doesn't feed it; `doctor` now checks this on any machine and says so; the zones' `enabled` flag is about power-limit enforcement, not the counters), sampling governor, `cycles-v1` (needs the perf collectors) |
-| **M2** | SIGSTOP/SIGCONT actuator through a pidfd, with ownership checks and a watchdog process (SIGKILL restore tested end to end); `avowatt verify` (switchback); `avowatt lockin` and `lockin selftest`; live TUI; advisor with share, predicted saving, verified saving, regime and task kind; restart-loop rule; lock-in first stage (CPU use of the target with and without the pause, F statistic; gates only κ, the watts per target CPU, as §5.1 and §5.3 specify, never ρ); frequent-wakeup rule (heuristic, under 10% CPU, top 3 shown); `cpu.max` actuator (`--throttle PERCENT` on `verify` and `lockin`, root only: the target moves into `/sys/fs/cgroup/avowatt/<pid>-<start>` with a 10 ms period, and a watchdog moves it back after SIGKILL, tested as root); lock-in predictions made at a binding PL1 are not saved, and saved ones carry an over-prediction warning (lock-in over-predicted in every run with a busy co-runner, see `docs/report.md` §5.3) | Advisor-initiated actions, dropped: avowatt only acts on a process when the user names it |
-| **M3** | Two short runs on one machine of lock-in prediction against switchback outcome: an accidental pilot, and a controlled 28 W vs 10 W run with a co-runner (`experiments/m1`, `docs/report.md` §5.3). Pausing saved about 0 W in both limits and lock-in over-predicted each time | Pre-registration, E1, E2 (an estimated 12 to 17 days of runs) |
+| **M2** | SIGSTOP/SIGCONT actuator through a pidfd, with ownership checks and a watchdog process (SIGKILL restore tested end to end); `avowatt verify` (switchback); `avowatt lockin` and `lockin selftest`; live TUI; advisor with share, predicted saving, verified saving, regime and task kind; restart-loop rule; lock-in first stage (CPU use of the target with and without the pause, F statistic; gates only κ, the watts per target CPU, as §5.1 and §5.3 specify, never ρ); frequent-wakeup rule (heuristic, under 10% CPU, top 3 shown); `cpu.max` actuator (`--throttle PERCENT` on `verify` and `lockin`, root only: the target moves into `/sys/fs/cgroup/avowatt/<pid>-<start>` with a 10 ms period, and a watchdog moves it back after SIGKILL, tested as root); lock-in predictions made at a binding PL1 are not saved, and saved ones carry an over-prediction warning (lock-in read higher than switchback in every pause run with a busy co-runner, see `docs/report.md` §5.3); `--out` saves every reading with its power limit and temperature | Advisor-initiated actions, dropped: avowatt only acts on a process when the user names it |
+| **M3** | A co-runner experiment on one machine, 3 repeats (`experiments/m1/corunner.sh`, `docs/report.md` §5.3): pausing a busy loop saved 11.2 W alone and 1.4 W next to a second busy loop at the 15 W limit; lock-in read 0.9 to 1.1 W too high with the co-runner. An earlier 28 W vs 10 W run is inconclusive at 28 W, because the limit did not stay there | Pre-registration, E1, E2 (an estimated 12 to 17 days of runs) |
 | **M4** | `.deb` with man page, binary tarball with SHA-256 sums, CycloneDX SBOM, CI workflow, releases built in CI and signed with keyless Sigstore build attestations, opt-in `setup-access` helper (run as root on the development laptop: grant, a replayed udev add event, and removal), the report (`docs/report.md`), recorded demo | A signed apt repository (§11) |
 
 ---
@@ -32,7 +32,7 @@ What is not established, as far as we know (to verify in M0): whether **attribut
 
 **The contribution is decision quality**, measured as **action regret**. Lock-in measurement is one instrument used to make better decisions; it is not claimed to be an oracle.
 
-### 0.2 Pre-registered hypotheses
+### 0.2 Hypotheses (planned; not yet pre-registered)
 
 Each hypothesis has three possible outcomes. Equivalence-style tests use 95% bootstrap CIs.
 
@@ -238,13 +238,13 @@ These measure **the effect of an action**, not "the process's intrinsic energy".
 - A maximal-length PRBS with an independent seed per target. Slot length is chosen by E0 from 250 / 500 / 1000 ms.
 - RAPL `energy_uj` is read every 10 ms. Its effective update rate and quantization are characterized in E0.
 - **Estimator:** reduced form `P_k = b + ρ·c_k + trend_k + Σ other codes + ε`, with first stage `u_k = a + π·c_k + …`.
-  - Uncertainty from a moving-block bootstrap.
+  - Uncertainty from a moving-block bootstrap. (As built: batch means with a Student-t interval, because the bootstrap's intervals covered only 87 to 90% in simulation; see `docs/report.md` §4.5.)
   - An estimate is valid only if F > 10 (for κ) and the CI half-width is below 25% of ρ.
 - **Output:** predicted ΔP for a throttle action, with its CI. It's calibrated against switchback outcomes in E2: if predictions don't track outcomes, the advisor stops using them.
 
 ### 5.4 Switchback A/B (`avowatt verify`)
 - Alternate randomized `action / no-action` blocks: 60s each, with the first 10s of every block discarded as transition. At least 12 pairs.
-- Report realized ΔP (package and psys) with a paired-bootstrap CI.
+- Report realized ΔP (package and psys) with a paired-bootstrap CI. (As built: a paired Student-t interval, since a bootstrap over 5 to 12 pairs covered only 85 to 90%.)
 - The same engine measures outcomes in the experiments.
 
 ### 5.5 Power-limit control (experiment harness only, root)
